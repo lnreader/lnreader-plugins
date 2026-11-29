@@ -3,7 +3,25 @@ import { fetchApi, FetchInit } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
 import { Filters } from '@libs/filterInputs';
+import {
+  PluginError,
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  httpError,
+  isPluginError,
+  type PluginErrorCode,
+} from '@libs/pluginError';
 import { load } from 'cheerio';
+
+const NOT_FOUND_TITLE_REGEX =
+  /^(?:error\s*)?404\b|\b404\s*(?:error|not found|page not found)\b|\bpage not found\b/i;
+const RATE_LIMIT_REGEX =
+  /\b(?:you are being rate limited|too many requests)\b/i;
+const ALERT_RATE_LIMIT_REGEX =
+  /rate.?limit|too (?:many|fast)|wait\s+\d+|(?:every|in)\s+\d+\s*(?:sec|second|s\b)/i;
+const APP_STORE_URL_REGEX =
+  /^https?:\/\/(?:play\.google\.com|apps\.apple\.com)\//i;
 
 const escapeMap: Record<string, string> = {
   '&': '&amp;',
@@ -68,7 +86,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     this.icon = `multisrc/readnovelfull/${metadata.id.toLowerCase()}/icon.png`;
     this.site = metadata.sourceSite;
     const versionIncrements = metadata.options?.versionIncrements || 0;
-    this.version = `2.3.${4 + versionIncrements}`;
+    this.version = `2.3.${5 + versionIncrements}`;
     this.options = metadata.options;
     this.filters = metadata.filters;
     if (this.options?.imageReferer) {
@@ -98,6 +116,91 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
 
   async sleep(ms: number) {
     return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  private throwIfErrorPage(
+    html: string,
+    url: string,
+    notFoundCode?: PluginErrorCode,
+  ): void {
+    if (notFoundCode) {
+      const titleMatch = html.match(/<title[^>]*>([^<]*)<\/title>/i);
+      const title = titleMatch ? titleMatch[1].trim() : '';
+      if (title && NOT_FOUND_TITLE_REGEX.test(title)) {
+        throw createPluginError(notFoundCode, { status: 404, url });
+      }
+    }
+    if (RATE_LIMIT_REGEX.test(html)) {
+      throw createPluginError(PluginError.RateLimited, { status: 429, url });
+    }
+  }
+
+  private hasReadableContent(html: string): boolean {
+    if (/<img\b/i.test(html)) return true;
+    return (
+      html
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/<[^>]*>/g, '')
+        .replace(/&nbsp;/gi, ' ')
+        .trim().length > 0
+    );
+  }
+
+  private checkAppStoreRedirect(responseUrl?: string): void {
+    if (responseUrl && APP_STORE_URL_REGEX.test(responseUrl)) {
+      throw createPluginError(PluginError.InvalidResponse, {
+        message:
+          'Site redirected to an app store; content is unavailable on the web.',
+        url: responseUrl,
+      });
+    }
+  }
+
+  private async fetchHtml(
+    url: string,
+    options?: {
+      fetchInit?: FetchInit;
+      notFoundCode?: PluginErrorCode;
+      allowNotFound?: boolean;
+    },
+  ): Promise<{ html: string; url: string; notFound: boolean }> {
+    const response = await fetchApi(url, options?.fetchInit);
+    if (options?.allowNotFound && response.status === 404) {
+      return { html: '', url: response.url || url, notFound: true };
+    }
+    checkResponse(response, { notFoundCode: options?.notFoundCode });
+    const responseUrl = response.url || url;
+    this.checkAppStoreRedirect(responseUrl);
+    const html = await response.text();
+    assertNoChallenge(html, url, response.url);
+    return { html, url: responseUrl, notFound: false };
+  }
+
+  private parseAjaxJson(
+    body: string,
+    responseUrl: string,
+  ): { html: string; totalPage?: unknown } {
+    let json: unknown = null;
+    try {
+      json = JSON.parse(body);
+    } catch {
+      this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
+    }
+    if (
+      !json ||
+      typeof json !== 'object' ||
+      Array.isArray(json) ||
+      typeof (json as { html?: unknown }).html !== 'string'
+    ) {
+      this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
+      throw createPluginError(PluginError.InvalidResponse, {
+        message: 'Source returned an unexpected chapter list.',
+        url: responseUrl,
+      });
+    }
+    return json as { html: string; totalPage?: unknown };
   }
 
   parseNovels(html: string) {
@@ -255,12 +358,8 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
       pageSize,
       rateLimitState,
     );
-    if (!first) {
-      return [];
-    }
 
     const allChapters: Plugin.ChapterItem[] = [...first.chapters];
-    let fetchedPages = 1;
 
     if (first.totalPages > 1) {
       for (let page = 2; page <= first.totalPages; page++) {
@@ -270,10 +369,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
           pageSize,
           rateLimitState,
         );
-        if (result) {
-          allChapters.push(...result.chapters);
-          fetchedPages++;
-        }
+        allChapters.push(...result.chapters);
       }
     }
 
@@ -285,9 +381,10 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     page: number,
     pageSize: number,
     rateLimitState: { backoffUntil: number },
-  ): Promise<{ totalPages: number; chapters: Plugin.ChapterItem[] } | null> {
+  ): Promise<{ totalPages: number; chapters: Plugin.ChapterItem[] }> {
     const url = `${this.site}${novelPath}?ajax=chapters&page=${page}&pageSize=${pageSize}`;
     const maxAttempts = 3;
+    let lastError: Error | undefined;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       // Wait out any rate-limit cooldown before sending.
@@ -298,35 +395,65 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
 
       try {
         const result = await fetchApi(url);
+        const responseUrl = result.url || url;
         if (result.ok) {
-          const json = await result.json();
+          this.checkAppStoreRedirect(responseUrl);
+          const body = await result.text();
+          assertNoChallenge(body, url, result.url);
+          const json = this.parseAjaxJson(body, responseUrl);
           const chapters = this.parseChapterListFragment(
-            json.html || '',
+            json.html,
             (page - 1) * pageSize,
           );
           await this.sleep(150); // pacing delay — confirmed safe (zero 429s) across multiple runs/novels
-          return { totalPages: json.totalPage || 1, chapters };
+          return {
+            totalPages: Number(json.totalPage) || 1,
+            chapters,
+          };
         }
 
+        if (
+          result.status === 401 ||
+          result.status === 403 ||
+          result.status === 404
+        ) {
+          checkResponse(result, { notFoundCode: PluginError.NovelNotFound });
+        }
+
+        lastError = httpError(result.status, undefined, responseUrl);
+
         if (result.status === 429) {
-          const retryAfterHeader = result.headers?.get?.('Retry-After');
-          const retryAfterMs = retryAfterHeader
-            ? Number(retryAfterHeader) * 1000
-            : 3000 * (attempt + 1); // fallback: 3s, 6s, 9s
-          const cooldownUntil = Date.now() + retryAfterMs;
-          // Only extend the cooldown, never shorten it
-          if (cooldownUntil > rateLimitState.backoffUntil) {
-            rateLimitState.backoffUntil = cooldownUntil;
+          if (attempt < maxAttempts - 1) {
+            const retryAfterHeader = result.headers?.get?.('Retry-After');
+            const parsed = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+            const retryAfterMs =
+              Number.isFinite(parsed) && parsed > 0
+                ? parsed * 1000
+                : 3000 * (attempt + 1); // fallback: 3s, 6s, 9s
+            const cooldownUntil = Date.now() + retryAfterMs;
+            // Only extend the cooldown, never shorten it
+            if (cooldownUntil > rateLimitState.backoffUntil) {
+              rateLimitState.backoffUntil = cooldownUntil;
+            }
           }
-        } else {
+        } else if (attempt < maxAttempts - 1) {
           await this.sleep(800 * (attempt + 1));
         }
       } catch (err) {
-        await this.sleep(800 * (attempt + 1));
+        if (isPluginError(err)) {
+          throw err;
+        }
+        lastError = createPluginError(PluginError.NetworkError, {
+          message: err instanceof Error ? err.message : undefined,
+          url,
+        });
+        if (attempt < maxAttempts - 1) {
+          await this.sleep(800 * (attempt + 1));
+        }
       }
     }
 
-    return null;
+    throw lastError ?? createPluginError(PluginError.NetworkError, { url });
   }
   // ============================================================================================
 
@@ -402,14 +529,11 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
       }
     }
 
-    const result = await fetchApi(url);
-    if (!result.ok) {
-      throw new Error(
-        `Could not reach site (${result.status}: ${result.statusText}) try to open in webview.`,
-      );
-    }
-    const html = await result.text();
+    const { html, url: responseUrl } = await this.fetchHtml(url);
     const novels = this.parseNovels(html);
+    if (novels.length === 0) {
+      this.throwIfErrorPage(html, responseUrl, PluginError.NotFound);
+    }
     const paths = novels.map(n => n.path);
 
     // If the previous and current page share the same novel items then return []
@@ -429,15 +553,9 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const url = this.site + novelPath;
-    const result = await fetchApi(url);
-    if (!result.ok) {
-      throw new Error(
-        result.status === 404
-          ? 'Novel not found (404), it may have been removed from this source.'
-          : `Could not reach site (${result.status}: ${result.statusText}) try to open in webview.`,
-      );
-    }
-    const body = await result.text();
+    const { html: body, url: responseUrl } = await this.fetchHtml(url, {
+      notFoundCode: PluginError.NovelNotFound,
+    });
 
     const novel: Partial<Plugin.SourceNovel> = {
       path: novelPath,
@@ -754,6 +872,15 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     parser.write(body);
     parser.end();
 
+    if (!novel.name && chapters.length === 0) {
+      this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
+      if (!novel.cover && !novel.summary) {
+        throw createPluginError(PluginError.InvalidResponse, {
+          url: responseUrl,
+        });
+      }
+    }
+
     if (this.options.chapterListPaginated) {
       novel.chapters = await this.fetchAllChaptersViaJsonAjax(novelPath);
     } else if (this.options.noAjax && chapters.length > 0 && !totalChapter) {
@@ -783,93 +910,95 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
         chaptersUrl = `${this.site}${chapterListing}?${params.toString()}`;
       }
 
-      const ajaxResult = await fetchApi(chaptersUrl, fetchOptions);
-      if (!ajaxResult.ok) {
-        console.error(`Failed to fetch chapters: ${ajaxResult.status}`);
-        novel.chapters = [];
-      } else {
-        const ajaxBody = await ajaxResult.text();
-        let ajaxHtml = ajaxBody;
-        try {
-          const json = JSON.parse(ajaxBody);
-          if (typeof json.html === 'string') {
-            ajaxHtml = json.html;
+      const { html: ajaxBody, url: ajaxResponseUrl } = await this.fetchHtml(
+        chaptersUrl,
+        { fetchInit: fetchOptions, notFoundCode: PluginError.NovelNotFound },
+      );
+      const trimmedAjax = ajaxBody.trim();
+      const ajaxHtml =
+        trimmedAjax.startsWith('{') || trimmedAjax.startsWith('[')
+          ? this.parseAjaxJson(trimmedAjax, ajaxResponseUrl).html
+          : ajaxBody;
+      const ajaxChapters: Plugin.ChapterItem[] = [];
+      let tempAjaxChapter: Partial<Plugin.ChapterItem> = {};
+
+      const ajaxParser = new Parser({
+        onopentag: (name, attribs) => {
+          let chapterHref: string | undefined;
+          let initialName: string | undefined;
+
+          if (name === 'a' && attribs.href) {
+            chapterHref = attribs.href;
+            initialName = attribs.title || '';
+            pushState(ParsingState.Chapter);
+          } else if (name === 'option' && attribs.value) {
+            chapterHref = attribs.value;
+            initialName = '';
+            pushState(ParsingState.Chapter);
           }
-        } catch {
-          // eslint
+
+          if (chapterHref !== undefined) {
+            tempAjaxChapter.path = this.resolvePath(chapterHref);
+            tempAjaxChapter.name = initialName;
+          }
+        },
+
+        ontext: data => {
+          const text = data.trim();
+          if (
+            currentState() === ParsingState.Chapter &&
+            !tempAjaxChapter.name &&
+            text
+          ) {
+            tempAjaxChapter.name += text;
+          }
+        },
+
+        onclosetag: name => {
+          if (
+            (name === 'a' || name === 'option') &&
+            currentState() === ParsingState.Chapter
+          ) {
+            if (tempAjaxChapter.name && tempAjaxChapter.path) {
+              tempAjaxChapter.name = tempAjaxChapter.name.trim();
+              tempAjaxChapter.releaseTime = null;
+              ajaxChapters.push({
+                ...tempAjaxChapter,
+              } as Plugin.ChapterItem);
+            }
+            tempAjaxChapter = {};
+            popState();
+          }
+        },
+      });
+
+      ajaxParser.write(ajaxHtml);
+      ajaxParser.end();
+      if (ajaxChapters.length === 0) {
+        this.throwIfErrorPage(
+          ajaxHtml,
+          ajaxResponseUrl,
+          PluginError.NovelNotFound,
+        );
+        if (totalChapter && totalChapter > 0) {
+          throw createPluginError(PluginError.InvalidResponse, {
+            message: `Source reported ${totalChapter} chapters but returned none.`,
+            url: ajaxResponseUrl,
+          });
         }
-        const ajaxChapters: Plugin.ChapterItem[] = [];
-        let tempAjaxChapter: Partial<Plugin.ChapterItem> = {};
-
-        const ajaxParser = new Parser({
-          onopentag: (name, attribs) => {
-            let chapterHref: string | undefined;
-            let initialName: string | undefined;
-
-            if (name === 'a' && attribs.href) {
-              chapterHref = attribs.href;
-              initialName = attribs.title || '';
-              pushState(ParsingState.Chapter);
-            } else if (name === 'option' && attribs.value) {
-              chapterHref = attribs.value;
-              initialName = '';
-              pushState(ParsingState.Chapter);
-            }
-
-            if (chapterHref !== undefined) {
-              tempAjaxChapter.path = this.resolvePath(chapterHref);
-              tempAjaxChapter.name = initialName;
-            }
-          },
-
-          ontext: data => {
-            const text = data.trim();
-            if (
-              currentState() === ParsingState.Chapter &&
-              !tempAjaxChapter.name &&
-              text
-            ) {
-              tempAjaxChapter.name += text;
-            }
-          },
-
-          onclosetag: name => {
-            if (
-              (name === 'a' || name === 'option') &&
-              currentState() === ParsingState.Chapter
-            ) {
-              if (tempAjaxChapter.name && tempAjaxChapter.path) {
-                tempAjaxChapter.name = tempAjaxChapter.name.trim();
-                tempAjaxChapter.releaseTime = null;
-                ajaxChapters.push({
-                  ...tempAjaxChapter,
-                } as Plugin.ChapterItem);
-              }
-              tempAjaxChapter = {};
-              popState();
-            }
-          },
-        });
-
-        ajaxParser.write(ajaxHtml);
-        ajaxParser.end();
-        novel.chapters = ajaxChapters;
       }
+      novel.chapters = ajaxChapters;
     }
 
     return novel as Plugin.SourceNovel;
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
-    const response = await fetchApi(this.site + chapterPath);
-    if (!response.ok) {
-      throw new Error(
-        response.status === 404
-          ? 'Chapter not found (404), it may have been removed from this source.'
-          : `Could not reach site (${response.status}: ${response.statusText}) try to open in webview.`,
-      );
-    }
-    let html = await response.text();
+    const url = this.site + chapterPath;
+    const { html: rawHtml, url: responseUrl } = await this.fetchHtml(url, {
+      notFoundCode: PluginError.ChapterNotFound,
+    });
+    let html = rawHtml;
     if (this.options?.customJs) {
       try {
         const $ = load(html);
@@ -1014,7 +1143,14 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     parser.write(html);
     parser.end();
 
-    return chapterHtml.join('');
+    const content = chapterHtml.join('');
+    if (!this.hasReadableContent(content)) {
+      this.throwIfErrorPage(html, responseUrl, PluginError.ChapterNotFound);
+      throw createPluginError(PluginError.EmptyContent, {
+        url: responseUrl,
+      });
+    }
+    return content;
   }
 
   async searchNovels(
@@ -1054,25 +1190,44 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
         }
       : undefined;
 
-    const result = await fetchApi(url, fetchOptions);
-    this.lastSearch = Date.now();
+    let html: string;
+    let responseUrl: string;
+    try {
+      const res = await this.fetchHtml(url, {
+        fetchInit: fetchOptions,
+        allowNotFound: page > 1,
+      });
+      if (res.notFound) return [];
+      html = res.html;
+      responseUrl = res.url;
+    } finally {
+      this.lastSearch = Date.now();
+    }
 
-    // Some sites (e.g. novelfull.com) return 404 for pages past the last one
-    if (result.status === 404 && page > 1) return [];
-
-    if (!result.ok) {
-      throw new Error(
-        `Could not reach site ('${result.status}') try to open in webview.`,
+    // Check for alert error messages, ported over from cheerio
+    const rawAlert = html.match(/alert\((.*?)\)/)?.[1]?.trim() || '';
+    const alertText = rawAlert.replace(/^(['"])(.*)\1$/, '$2').trim();
+    if (alertText) {
+      const isRateLimit = ALERT_RATE_LIMIT_REGEX.test(alertText);
+      throw createPluginError(
+        isRateLimit ? PluginError.RateLimited : PluginError.InvalidResponse,
+        {
+          status: isRateLimit ? 429 : undefined,
+          message: alertText,
+          url: responseUrl,
+        },
       );
     }
 
-    const html = await result.text();
-
-    // Check for alert error messages, ported over from cheerio TODO: confirm behaviour
-    const alertText = html.match(/alert\((.*?)\)/)?.[1] || '';
-    if (alertText) throw new Error(alertText);
-
-    return this.parseNovels(html);
+    const novels = this.parseNovels(html);
+    if (novels.length === 0) {
+      this.throwIfErrorPage(
+        html,
+        responseUrl,
+        page === 1 ? PluginError.NotFound : undefined,
+      );
+    }
+    return novels;
   }
 }
 
