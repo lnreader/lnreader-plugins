@@ -321,6 +321,45 @@ async function probeSiteReachability(site) {
   }
 }
 
+export async function suggestMatchingPluginPaths(pluginPath) {
+  const absPath = path.resolve(REPO_ROOT, pluginPath);
+  const dir = path.dirname(absPath);
+  const base = path.basename(absPath);
+  const normalize = s => s.replace(/[\s-.]+/g, '').toLowerCase();
+  const generatorMatch = base.match(/(\[[^\]]+\])\.ts$/i);
+  const generatorTag = generatorMatch ? generatorMatch[1].toLowerCase() : null;
+
+  const entries = await fs.readdir(dir).catch(() => []);
+  const targetNorm = normalize(base);
+  const exactMatches = entries.filter(
+    entry => entry.endsWith('.ts') && normalize(entry) === targetNorm,
+  );
+  const matches =
+    exactMatches.length > 0
+      ? exactMatches
+      : generatorTag
+        ? entries
+            .filter(entry => entry.toLowerCase().endsWith(`${generatorTag}.ts`))
+            .slice(0, 5)
+        : [];
+
+  if (matches.length > 0) {
+    const formatted = matches.map(entry => {
+      const fullPath = path.join(dir, entry);
+      const rel = path.relative(REPO_ROOT, fullPath);
+      return rel && !rel.startsWith('..') && !path.isAbsolute(rel)
+        ? rel
+        : entry;
+    });
+    return `Did you mean: ${formatted.join(', ')}?`;
+  }
+
+  if (generatorTag) {
+    return 'Generated multisrc file not found — run "npm run build:multisrc" first (note: spaces, hyphens, and dots are stripped from sourceName).';
+  }
+  return '';
+}
+
 async function checkPlugin(pluginPath) {
   const result = { pluginPath, steps: [], loadError: null };
   // Parked broken sources are deliberately excluded from production
@@ -338,7 +377,8 @@ async function checkPlugin(pluginPath) {
   try {
     plugin = await loadPluginInstance(pluginPath);
   } catch (error) {
-    result.loadError = error.message;
+    const hint = await suggestMatchingPluginPaths(pluginPath);
+    result.loadError = hint ? `${error.message}\n${hint}` : error.message;
     return result;
   }
 

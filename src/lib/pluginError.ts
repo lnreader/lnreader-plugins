@@ -44,6 +44,9 @@ const CHALLENGE_TITLES = [
   'attention required! | cloudflare',
 ];
 
+const APP_STORE_URL_REGEX =
+  /^https?:\/\/(?:play\.google\.com|apps\.apple\.com)\//i;
+
 function getHostnameBase(url: string): string {
   const match = url.match(/^https?:\/\/([^/?#]+)/i);
   const host = (match ? match[1] : '').toLowerCase().replace(/^www\./, '');
@@ -112,6 +115,9 @@ export function isChallengeHtml(
   responseUrl?: string,
 ): boolean {
   if (requestUrl && responseUrl) {
+    if (APP_STORE_URL_REGEX.test(responseUrl)) {
+      return false;
+    }
     const reqHost = getHostnameBase(requestUrl);
     const resHost = getHostnameBase(responseUrl);
     if (reqHost && resHost && reqHost !== resHost) {
@@ -132,6 +138,14 @@ export function assertNoChallenge(
   responseUrl?: string,
   message?: string,
 ): void {
+  if (responseUrl && APP_STORE_URL_REGEX.test(responseUrl)) {
+    throw createPluginError(PluginError.InvalidResponse, {
+      message:
+        message ||
+        'Site redirected to an app store; content is unavailable on the web.',
+      url: responseUrl,
+    });
+  }
   if (isChallengeHtml(html, requestUrl, responseUrl)) {
     throw createPluginError(PluginError.Captcha, {
       status: 403,
