@@ -9,6 +9,7 @@ on:
       - src/types/constants.ts
       - scripts/terser.js
       - scripts/live-check-plugin.js
+      - scripts/live-check-plugin.test.js
       - scripts/plugin-error.test.js
       - package.json
       - .github/workflows/plugin-error-test.yml
@@ -43,3 +44,6 @@ jobs:
 
       - name: Run Plugin Error Tests
         run: npm run test:plugin-error
+
+      - name: Run Live Check Tooling Tests
+        run: npm run test:live-check

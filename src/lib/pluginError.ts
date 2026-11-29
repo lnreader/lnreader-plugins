@@ -45,7 +45,11 @@ const CHALLENGE_TITLES = [
 ];
 
 const APP_STORE_URL_REGEX =
-  /^https?:\/\/(?:play\.google\.com|apps\.apple\.com)\//i;
+  /^https?:\/\/(?:play\.google\.com|apps\.apple\.com)(?:[/?#]|$)/i;
+
+function isAppStoreRedirect(url?: string): boolean {
+  return Boolean(url && APP_STORE_URL_REGEX.test(url));
+}
 
 function getHostnameBase(url: string): string {
   const match = url.match(/^https?:\/\/([^/?#]+)/i);
@@ -114,10 +118,10 @@ export function isChallengeHtml(
   requestUrl?: string,
   responseUrl?: string,
 ): boolean {
+  if (isAppStoreRedirect(responseUrl)) {
+    return false;
+  }
   if (requestUrl && responseUrl) {
-    if (APP_STORE_URL_REGEX.test(responseUrl)) {
-      return false;
-    }
     const reqHost = getHostnameBase(requestUrl);
     const resHost = getHostnameBase(responseUrl);
     if (reqHost && resHost && reqHost !== resHost) {
@@ -138,7 +142,7 @@ export function assertNoChallenge(
   responseUrl?: string,
   message?: string,
 ): void {
-  if (responseUrl && APP_STORE_URL_REGEX.test(responseUrl)) {
+  if (isAppStoreRedirect(responseUrl)) {
     throw createPluginError(PluginError.InvalidResponse, {
       message:
         message ||

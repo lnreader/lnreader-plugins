@@ -323,6 +323,14 @@ async function probeSiteReachability(site) {
 
 export async function suggestMatchingPluginPaths(pluginPath) {
   const absPath = path.resolve(REPO_ROOT, pluginPath);
+  const exists = await fs
+    .access(absPath)
+    .then(() => true)
+    .catch(() => false);
+  if (exists) {
+    return '';
+  }
+
   const dir = path.dirname(absPath);
   const base = path.basename(absPath);
   const normalize = s => s.replace(/[\s-.]+/g, '').toLowerCase();
@@ -332,19 +340,14 @@ export async function suggestMatchingPluginPaths(pluginPath) {
   const entries = await fs.readdir(dir).catch(() => []);
   const targetNorm = normalize(base);
   const exactMatches = entries.filter(
-    entry => entry.endsWith('.ts') && normalize(entry) === targetNorm,
+    entry =>
+      entry !== base &&
+      entry.endsWith('.ts') &&
+      normalize(entry) === targetNorm,
   );
-  const matches =
-    exactMatches.length > 0
-      ? exactMatches
-      : generatorTag
-        ? entries
-            .filter(entry => entry.toLowerCase().endsWith(`${generatorTag}.ts`))
-            .slice(0, 5)
-        : [];
 
-  if (matches.length > 0) {
-    const formatted = matches.map(entry => {
+  if (exactMatches.length > 0) {
+    const formatted = exactMatches.map(entry => {
       const fullPath = path.join(dir, entry);
       const rel = path.relative(REPO_ROOT, fullPath);
       return rel && !rel.startsWith('..') && !path.isAbsolute(rel)

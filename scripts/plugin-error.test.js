@@ -7,10 +7,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 import { minify } from './terser.js';
-import {
-  isNetworkOrBlockError,
-  suggestMatchingPluginPaths,
-} from './live-check-plugin.js';
+import { isNetworkOrBlockError } from './live-check-plugin.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.join(__dirname, '..');
@@ -207,39 +204,51 @@ describe('@libs/pluginError', () => {
         ),
       err => isPluginError(err) && err.code === PluginError.InvalidResponse,
     );
-  });
-});
-
-describe('live-check-plugin path suggestions', () => {
-  it('suggests matching generated multisrc filenames and build:multisrc hints', async () => {
-    const tmpDir = await fs.mkdtemp(
-      path.join(os.tmpdir(), 'live-check-suggest-'),
+    assert.equal(
+      isChallengeHtml(
+        '<title>App</title>',
+        'https://lightnovelplus.com/ch1',
+        'https://play.google.com',
+      ),
+      false,
     );
-    try {
-      await fs.writeFile(
-        path.join(tmpDir, 'FreeWebNovel[readnovelfull].ts'),
-        '',
-        'utf8',
-      );
-      const matchHint = await suggestMatchingPluginPaths(
-        path.join(tmpDir, 'Free Web Novel[readnovelfull].ts'),
-      );
-      assert.ok(matchHint.includes('FreeWebNovel[readnovelfull].ts'));
-
-      const emptyDir = await fs.mkdtemp(
-        path.join(os.tmpdir(), 'live-check-suggest-empty-'),
-      );
-      try {
-        const buildHint = await suggestMatchingPluginPaths(
-          path.join(emptyDir, 'Missing[readnovelfull].ts'),
-        );
-        assert.ok(buildHint.includes('npm run build:multisrc'));
-      } finally {
-        await fs.rm(emptyDir, { recursive: true, force: true });
-      }
-    } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true });
-    }
+    assert.equal(
+      isChallengeHtml(
+        '<title>Just a moment...</title>',
+        undefined,
+        'https://play.google.com',
+      ),
+      false,
+    );
+    assert.equal(
+      isChallengeHtml(
+        '<title>App</title>',
+        'https://lightnovelplus.com/ch1',
+        'https://apps.apple.com',
+      ),
+      false,
+    );
+    assert.throws(
+      () =>
+        assertNoChallenge(
+          '<title>App</title>',
+          'https://lightnovelplus.com/ch1',
+          'https://play.google.com',
+        ),
+      err =>
+        isPluginError(err) &&
+        err.code === PluginError.InvalidResponse &&
+        err.url === 'https://play.google.com',
+    );
+    assert.throws(
+      () =>
+        assertNoChallenge(
+          '<title>App</title>',
+          'https://lightnovelplus.com/ch1',
+          'https://apps.apple.com',
+        ),
+      err => isPluginError(err) && err.code === PluginError.InvalidResponse,
+    );
   });
 });
 
