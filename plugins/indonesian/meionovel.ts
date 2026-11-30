@@ -564,17 +564,16 @@ function utf8Decode(bytes: number[]): string {
 /** Same decoding as the site's reader script (`wa()` in its app bundle). */
 function decodeContent(key: string, parts: [number, string][]): string {
   const keyBytes = base64ToBytes(key);
-  return parts
-    .slice()
-    .sort((a, b) => a[0] - b[0])
-    .map(([offset, chunk]) => {
-      const bytes = base64ToBytes(chunk);
-      for (let i = 0; i < bytes.length; i++) {
-        bytes[i] ^= keyBytes[(i + offset) % keyBytes.length];
-      }
-      return utf8Decode(bytes);
-    })
-    .join('');
+  // Join the decrypted bytes of every part first and decode UTF-8 once, so a
+  // character split across two parts is still decoded correctly.
+  const bytes: number[] = [];
+  for (const [offset, chunk] of parts.slice().sort((a, b) => a[0] - b[0])) {
+    const partBytes = base64ToBytes(chunk);
+    for (let i = 0; i < partBytes.length; i++) {
+      bytes.push(partBytes[i] ^ keyBytes[(i + offset) % keyBytes.length]);
+    }
+  }
+  return utf8Decode(bytes);
 }
 
 export default new MeioNovel();
