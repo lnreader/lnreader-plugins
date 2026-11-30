@@ -79,6 +79,9 @@
     "options": {
       "latestPage": "sort/updates",
       "searchPage": "search",
+      "chapterListing": "ajax/chapter-option",
+      "chapterFormat": "json",
+      "hasLocked": true,
       "versionIncrements": 0,
       "customJs": "$('[class*=\"app-promo\"]').remove();"
     }

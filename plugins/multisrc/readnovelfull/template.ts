@@ -3,6 +3,7 @@ import { fetchApi, FetchInit } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
 import { Filters } from '@libs/filterInputs';
+import { storage } from '@libs/storage';
 import {
   PluginError,
   assertNoChallenge,
@@ -36,6 +37,19 @@ const escapeHtmlRegex = /[&<>"'\xA0\u200C]/g;
 const escapeHtml = (text: string) =>
   text.replace(escapeHtmlRegex, char => escapeMap[char]);
 
+type ChapterOptionJsonItem = {
+  chapter_id?: string;
+  chapter_name?: string;
+  url?: string;
+  premium?: boolean;
+  platinum?: boolean;
+};
+
+type ChapterOptionJsonResponse = {
+  success?: boolean;
+  chapters?: ChapterOptionJsonItem[];
+};
+
 type ReadNovelFullOptions = {
   lang?: string;
   versionIncrements?: number;
@@ -43,6 +57,8 @@ type ReadNovelFullOptions = {
   searchPage: string;
   chapterListing?: string;
   chapterParam?: string;
+  chapterFormat?: 'json';
+  hasLocked?: boolean;
   pageParam?: string;
   novelListing?: string;
   typeParam?: string;
@@ -77,6 +93,14 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
   version: string;
   options: ReadNovelFullOptions;
   filters?: Filters | undefined;
+  pluginSettings?: Record<
+    string,
+    {
+      value: boolean;
+      label: string;
+      type: 'Switch';
+    }
+  >;
   imageRequestInit?: Plugin.ImageRequestInit;
   private lastPage: { no: number; paths: string[] } | null = null;
 
@@ -89,6 +113,15 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     this.version = `2.3.${5 + versionIncrements}`;
     this.options = metadata.options;
     this.filters = metadata.filters;
+    if (this.options?.hasLocked) {
+      this.pluginSettings = {
+        hideLocked: {
+          value: false,
+          label: 'Hide locked chapters',
+          type: 'Switch',
+        },
+      };
+    }
     if (this.options?.imageReferer) {
       this.imageRequestInit = {
         headers: {
@@ -176,6 +209,54 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     const html = await response.text();
     assertNoChallenge(html, url, response.url);
     return { html, url: responseUrl, notFound: false };
+  }
+
+  private shouldHideLocked(): boolean {
+    if (!this.options.hasLocked) return false;
+    const raw = storage.get('hideLocked');
+    return raw === true || raw === 'true';
+  }
+
+  private parseChapterOptionJson(
+    body: string,
+    responseUrl: string,
+    hideLocked: boolean,
+  ): Plugin.ChapterItem[] {
+    let json: unknown = null;
+    try {
+      json = JSON.parse(body);
+    } catch {
+      this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
+    }
+    if (!json || typeof json !== 'object' || Array.isArray(json)) {
+      this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
+      throw createPluginError(PluginError.InvalidResponse, {
+        message: 'Source returned an unexpected chapter list.',
+        url: responseUrl,
+      });
+    }
+    const payload = json as ChapterOptionJsonResponse;
+    if (payload.success === false || !Array.isArray(payload.chapters)) {
+      this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
+      throw createPluginError(PluginError.InvalidResponse, {
+        message: 'Source returned an unexpected chapter list.',
+        url: responseUrl,
+      });
+    }
+    const chapters: Plugin.ChapterItem[] = [];
+    for (const item of payload.chapters) {
+      const rawName = item.chapter_name?.trim();
+      const rawUrl = item.url?.trim();
+      if (!rawName || !rawUrl) continue;
+      const isLocked = Boolean(item.premium || item.platinum);
+      if (isLocked && hideLocked) continue;
+      chapters.push({
+        name: isLocked ? `🔒 ${rawName}` : rawName,
+        path: this.resolvePath(rawUrl),
+        releaseTime: null,
+      });
+    }
+    return chapters;
   }
 
   private parseAjaxJson(
@@ -890,6 +971,9 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
         this.options.chapterListing || 'ajax/chapter-archive';
       const ajaxParam = this.options.chapterParam || 'novelId';
       const params = new URLSearchParams({ [ajaxParam]: novelId });
+      if (this.options.chapterFormat) {
+        params.set('format', this.options.chapterFormat);
+      }
 
       let chaptersUrl: string;
       let fetchOptions: FetchInit | undefined;
@@ -908,6 +992,13 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
         };
       } else {
         chaptersUrl = `${this.site}${chapterListing}?${params.toString()}`;
+        if (this.options.chapterFormat === 'json') {
+          fetchOptions = {
+            headers: {
+              Accept: 'application/json',
+            },
+          };
+        }
       }
 
       const { html: ajaxBody, url: ajaxResponseUrl } = await this.fetchHtml(
@@ -915,79 +1006,119 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
         { fetchInit: fetchOptions, notFoundCode: PluginError.NovelNotFound },
       );
       const trimmedAjax = ajaxBody.trim();
-      const ajaxHtml =
-        trimmedAjax.startsWith('{') || trimmedAjax.startsWith('[')
-          ? this.parseAjaxJson(trimmedAjax, ajaxResponseUrl).html
-          : ajaxBody;
-      const ajaxChapters: Plugin.ChapterItem[] = [];
-      let tempAjaxChapter: Partial<Plugin.ChapterItem> = {};
+      const hideLocked = this.shouldHideLocked();
 
-      const ajaxParser = new Parser({
-        onopentag: (name, attribs) => {
-          let chapterHref: string | undefined;
-          let initialName: string | undefined;
-
-          if (name === 'a' && attribs.href) {
-            chapterHref = attribs.href;
-            initialName = attribs.title || '';
-            pushState(ParsingState.Chapter);
-          } else if (name === 'option' && attribs.value) {
-            chapterHref = attribs.value;
-            initialName = '';
-            pushState(ParsingState.Chapter);
-          }
-
-          if (chapterHref !== undefined) {
-            tempAjaxChapter.path = this.resolvePath(chapterHref);
-            tempAjaxChapter.name = initialName;
-          }
-        },
-
-        ontext: data => {
-          const text = data.trim();
-          if (
-            currentState() === ParsingState.Chapter &&
-            !tempAjaxChapter.name &&
-            text
-          ) {
-            tempAjaxChapter.name += text;
-          }
-        },
-
-        onclosetag: name => {
-          if (
-            (name === 'a' || name === 'option') &&
-            currentState() === ParsingState.Chapter
-          ) {
-            if (tempAjaxChapter.name && tempAjaxChapter.path) {
-              tempAjaxChapter.name = tempAjaxChapter.name.trim();
-              tempAjaxChapter.releaseTime = null;
-              ajaxChapters.push({
-                ...tempAjaxChapter,
-              } as Plugin.ChapterItem);
-            }
-            tempAjaxChapter = {};
-            popState();
-          }
-        },
-      });
-
-      ajaxParser.write(ajaxHtml);
-      ajaxParser.end();
-      if (ajaxChapters.length === 0) {
-        this.throwIfErrorPage(
-          ajaxHtml,
+      if (
+        this.options.chapterFormat === 'json' &&
+        (trimmedAjax.startsWith('{') || trimmedAjax.startsWith('['))
+      ) {
+        novel.chapters = this.parseChapterOptionJson(
+          trimmedAjax,
           ajaxResponseUrl,
-          PluginError.NovelNotFound,
+          hideLocked,
         );
-        if (totalChapter && totalChapter > 0) {
-          throw createPluginError(PluginError.InvalidResponse, {
-            message: `Source reported ${totalChapter} chapters but returned none.`,
-            url: ajaxResponseUrl,
-          });
+      } else {
+        const ajaxHtml =
+          trimmedAjax.startsWith('{') || trimmedAjax.startsWith('[')
+            ? this.parseAjaxJson(trimmedAjax, ajaxResponseUrl).html
+            : ajaxBody;
+        const ajaxChapters: Plugin.ChapterItem[] = [];
+        let tempAjaxChapter: Partial<Plugin.ChapterItem> = {};
+        let isLockedChapter = false;
+        let sawLockedChapter = false;
+
+        const ajaxParser = new Parser({
+          onopentag: (name, attribs) => {
+            let chapterHref: string | undefined;
+            let initialName: string | undefined;
+
+            if (name === 'a' && attribs.href) {
+              chapterHref = attribs.href;
+              initialName = attribs.title || '';
+              isLockedChapter = false;
+              pushState(ParsingState.Chapter);
+            } else if (name === 'option' && attribs.value) {
+              chapterHref = attribs.value;
+              initialName = '';
+              isLockedChapter = false;
+              pushState(ParsingState.Chapter);
+            } else if (currentState() === ParsingState.Chapter) {
+              const cls = attribs.class || '';
+              if (
+                cls.includes('chapter-tier-badge--premium') ||
+                cls.includes('chapter-tier-badge--platinum') ||
+                cls.includes('chapter-list-flag--premium')
+              ) {
+                isLockedChapter = true;
+              }
+            }
+
+            if (chapterHref !== undefined) {
+              tempAjaxChapter.path = this.resolvePath(chapterHref);
+              tempAjaxChapter.name = initialName;
+            }
+          },
+
+          ontext: data => {
+            const text = data.trim();
+            if (
+              currentState() === ParsingState.Chapter &&
+              !tempAjaxChapter.name &&
+              text
+            ) {
+              tempAjaxChapter.name += text;
+            }
+          },
+
+          onclosetag: name => {
+            if (
+              (name === 'a' || name === 'option') &&
+              currentState() === ParsingState.Chapter
+            ) {
+              if (tempAjaxChapter.name && tempAjaxChapter.path) {
+                if (this.options.hasLocked && isLockedChapter) {
+                  sawLockedChapter = true;
+                }
+                if (!(
+                  this.options.hasLocked &&
+                  isLockedChapter &&
+                  hideLocked
+                )) {
+                  const trimmedName = tempAjaxChapter.name.trim();
+                  tempAjaxChapter.name =
+                    this.options.hasLocked && isLockedChapter
+                      ? `🔒 ${trimmedName}`
+                      : trimmedName;
+                  tempAjaxChapter.releaseTime = null;
+                  ajaxChapters.push({
+                    ...tempAjaxChapter,
+                  } as Plugin.ChapterItem);
+                }
+              }
+              tempAjaxChapter = {};
+              isLockedChapter = false;
+              popState();
+            }
+          },
+        });
+
+        ajaxParser.write(ajaxHtml);
+        ajaxParser.end();
+        if (ajaxChapters.length === 0 && !sawLockedChapter) {
+          this.throwIfErrorPage(
+            ajaxHtml,
+            ajaxResponseUrl,
+            PluginError.NovelNotFound,
+          );
+          if (totalChapter && totalChapter > 0) {
+            throw createPluginError(PluginError.InvalidResponse, {
+              message: `Source reported ${totalChapter} chapters but returned none.`,
+              url: ajaxResponseUrl,
+            });
+          }
         }
+        novel.chapters = ajaxChapters;
       }
-      novel.chapters = ajaxChapters;
     }
 
     return novel as Plugin.SourceNovel;
