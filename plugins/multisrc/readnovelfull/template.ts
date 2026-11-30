@@ -168,7 +168,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     this.icon = `multisrc/readnovelfull/${metadata.id.toLowerCase()}/icon.png`;
     this.site = metadata.sourceSite;
     const versionIncrements = metadata.options?.versionIncrements || 0;
-    this.version = `2.3.${5 + versionIncrements}`;
+    this.version = `2.4.${versionIncrements}`;
     this.options = metadata.options;
     this.filters = metadata.filters;
     if (this.options?.hasLocked) {
@@ -197,13 +197,14 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     if (href.startsWith('http')) {
       const schemeEnd = href.indexOf('://');
       if (schemeEnd !== -1) {
-        const pathStart = href.indexOf('/', schemeEnd + 3);
-        if (pathStart === -1) return '';
+        const authorityStart = schemeEnd + 3;
         let pathEnd = href.length;
-        const queryIdx = href.indexOf('?', pathStart + 1);
+        const queryIdx = href.indexOf('?', authorityStart);
         if (queryIdx !== -1 && queryIdx < pathEnd) pathEnd = queryIdx;
-        const hashIdx = href.indexOf('#', pathStart + 1);
+        const hashIdx = href.indexOf('#', authorityStart);
         if (hashIdx !== -1 && hashIdx < pathEnd) pathEnd = hashIdx;
+        const pathStart = href.indexOf('/', authorityStart);
+        if (pathStart === -1 || pathStart >= pathEnd) return '';
         return href.slice(pathStart + 1, pathEnd);
       }
     }
@@ -259,24 +260,24 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     }
   }
 
-  private async fetchHtml(
+  private async fetchText(
     url: string,
     options?: {
       fetchInit?: FetchInit;
       notFoundCode?: PluginErrorCode;
       allowNotFound?: boolean;
     },
-  ): Promise<{ html: string; url: string; notFound: boolean }> {
+  ): Promise<{ body: string; url: string; notFound: boolean }> {
     const response = await fetchApi(url, options?.fetchInit);
     if (options?.allowNotFound && response.status === 404) {
-      return { html: '', url: response.url || url, notFound: true };
+      return { body: '', url: response.url || url, notFound: true };
     }
     checkResponse(response, { notFoundCode: options?.notFoundCode });
     const responseUrl = response.url || url;
     this.checkAppStoreRedirect(responseUrl);
-    const html = await response.text();
-    assertNoChallenge(html, url, response.url);
-    return { html, url: responseUrl, notFound: false };
+    const body = await response.text();
+    assertNoChallenge(body, url, response.url);
+    return { body, url: responseUrl, notFound: false };
   }
 
   private shouldHideLocked(): boolean {
@@ -285,11 +286,10 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     return raw === true || raw === 'true';
   }
 
-  private parseChapterOptionJson(
+  private parseJsonObject(
     body: string,
     responseUrl: string,
-    hideLocked: boolean,
-  ): Plugin.ChapterItem[] {
+  ): Record<string, unknown> {
     let json: unknown = null;
     try {
       json = JSON.parse(body);
@@ -307,7 +307,18 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
         url: responseUrl,
       });
     }
-    const payload = json as ChapterOptionJsonResponse;
+    return json as Record<string, unknown>;
+  }
+
+  private parseChapterOptionJson(
+    body: string,
+    responseUrl: string,
+    hideLocked: boolean,
+  ): Plugin.ChapterItem[] {
+    const payload = this.parseJsonObject(
+      body,
+      responseUrl,
+    ) as ChapterOptionJsonResponse;
     if (payload.success === false || !Array.isArray(payload.chapters)) {
       this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
       throw createPluginError(PluginError.InvalidResponse, {
@@ -336,22 +347,8 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     body: string,
     responseUrl: string,
   ): { html: string; totalPage?: unknown } {
-    let json: unknown = null;
-    try {
-      json = JSON.parse(body);
-    } catch {
-      this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
-      throw createPluginError(PluginError.InvalidResponse, {
-        message: 'Source returned an unexpected chapter list.',
-        url: responseUrl,
-      });
-    }
-    if (
-      !json ||
-      typeof json !== 'object' ||
-      Array.isArray(json) ||
-      typeof (json as { html?: unknown }).html !== 'string'
-    ) {
+    const json = this.parseJsonObject(body, responseUrl);
+    if (typeof json.html !== 'string') {
       this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
       throw createPluginError(PluginError.InvalidResponse, {
         message: 'Source returned an unexpected chapter list.',
@@ -685,7 +682,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
       }
     }
 
-    const { html, url: responseUrl } = await this.fetchHtml(url);
+    const { body: html, url: responseUrl } = await this.fetchText(url);
     const novels = this.parseNovels(html);
     if (novels.length === 0) {
       this.throwIfErrorPage(html, responseUrl, PluginError.NotFound);
@@ -709,7 +706,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const url = this.site + novelPath;
-    const { html: body, url: responseUrl } = await this.fetchHtml(url, {
+    const { body, url: responseUrl } = await this.fetchText(url, {
       notFoundCode: PluginError.NovelNotFound,
     });
 
@@ -1064,21 +1061,17 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
         }
       }
 
-      const { html: ajaxBody, url: ajaxResponseUrl } = await this.fetchHtml(
+      const { body: ajaxBody, url: ajaxResponseUrl } = await this.fetchText(
         chaptersUrl,
         { fetchInit: fetchOptions, notFoundCode: PluginError.NovelNotFound },
       );
       const trimmedAjax = ajaxBody.trim();
-      const hideLocked = this.shouldHideLocked();
 
-      if (
-        this.options.chapterFormat === 'json' &&
-        (trimmedAjax.startsWith('{') || trimmedAjax.startsWith('['))
-      ) {
+      if (this.options.chapterFormat === 'json') {
         novel.chapters = this.parseChapterOptionJson(
           trimmedAjax,
           ajaxResponseUrl,
-          hideLocked,
+          this.shouldHideLocked(),
         );
       } else {
         const ajaxHtml =
@@ -1087,8 +1080,6 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
             : ajaxBody;
         const ajaxChapters: Plugin.ChapterItem[] = [];
         let tempAjaxChapter: Partial<Plugin.ChapterItem> = {};
-        let isLockedChapter = false;
-        let sawLockedChapter = false;
 
         const ajaxParser = new Parser({
           onopentag: (name, attribs) => {
@@ -1098,25 +1089,11 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
             if (name === 'a' && attribs.href) {
               chapterHref = attribs.href;
               initialName = attribs.title || '';
-              isLockedChapter = false;
               pushState(ParsingState.Chapter);
             } else if (name === 'option' && attribs.value) {
               chapterHref = attribs.value;
               initialName = '';
-              isLockedChapter = false;
               pushState(ParsingState.Chapter);
-            } else if (
-              this.options.hasLocked &&
-              currentState() === ParsingState.Chapter
-            ) {
-              const cls = attribs.class || '';
-              if (
-                cls.includes('chapter-tier-badge--premium') ||
-                cls.includes('chapter-tier-badge--platinum') ||
-                cls.includes('chapter-list-flag--premium')
-              ) {
-                isLockedChapter = true;
-              }
             }
 
             if (chapterHref !== undefined) {
@@ -1144,25 +1121,11 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
               currentState() === ParsingState.Chapter
             ) {
               if (tempAjaxChapter.name && tempAjaxChapter.path) {
-                if (this.options.hasLocked && isLockedChapter) {
-                  sawLockedChapter = true;
-                }
-                if (!(
-                  this.options.hasLocked &&
-                  isLockedChapter &&
-                  hideLocked
-                )) {
-                  const trimmedName = tempAjaxChapter.name.trim();
-                  tempAjaxChapter.name =
-                    this.options.hasLocked && isLockedChapter
-                      ? `🔒 ${trimmedName}`
-                      : trimmedName;
-                  tempAjaxChapter.releaseTime = null;
-                  ajaxChapters.push(tempAjaxChapter as Plugin.ChapterItem);
-                }
+                tempAjaxChapter.name = tempAjaxChapter.name.trim();
+                tempAjaxChapter.releaseTime = null;
+                ajaxChapters.push(tempAjaxChapter as Plugin.ChapterItem);
               }
               tempAjaxChapter = {};
-              isLockedChapter = false;
               popState();
             }
           },
@@ -1170,7 +1133,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
 
         ajaxParser.write(ajaxHtml);
         ajaxParser.end();
-        if (ajaxChapters.length === 0 && !sawLockedChapter) {
+        if (ajaxChapters.length === 0) {
           this.throwIfErrorPage(
             ajaxHtml,
             ajaxResponseUrl,
@@ -1192,7 +1155,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
 
   async parseChapter(chapterPath: string): Promise<string> {
     const url = this.site + chapterPath;
-    const { html: rawHtml, url: responseUrl } = await this.fetchHtml(url, {
+    const { body: rawHtml, url: responseUrl } = await this.fetchText(url, {
       notFoundCode: PluginError.ChapterNotFound,
     });
     let html = rawHtml;
@@ -1393,12 +1356,12 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     let html: string;
     let responseUrl: string;
     try {
-      const res = await this.fetchHtml(url, {
+      const res = await this.fetchText(url, {
         fetchInit: fetchOptions,
         allowNotFound: page > 1,
       });
       if (res.notFound) return [];
-      html = res.html;
+      html = res.body;
       responseUrl = res.url;
     } finally {
       this.lastSearch = Date.now();
