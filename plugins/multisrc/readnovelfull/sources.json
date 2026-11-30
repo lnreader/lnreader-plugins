@@ -83,7 +83,7 @@
       "chapterFormat": "json",
       "hasLocked": true,
       "versionIncrements": 0,
-      "customJs": "$('[class*=\"app-promo\"]').remove();"
+      "stripClasses": ["app-promo"]
     }
   },
   {

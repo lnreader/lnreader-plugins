@@ -23,6 +23,63 @@ const ALERT_RATE_LIMIT_REGEX =
   /rate.?limit|too (?:many|fast)|wait\s+\d+|(?:every|in)\s+\d+\s*(?:sec|second|s\b)/i;
 const APP_STORE_URL_REGEX =
   /^https?:\/\/(?:play\.google\.com|apps\.apple\.com)\//i;
+const TITLE_TAG_REGEX = /<title[^>]*>([^<]*)<\/title>/i;
+const IMG_TAG_REGEX = /<img\b/i;
+const SCRIPT_TAG_REGEX = /<script\b[^>]*>[\s\S]*?<\/script>/gi;
+const STYLE_TAG_REGEX = /<style\b[^>]*>[\s\S]*?<\/style>/gi;
+const HTML_COMMENT_REGEX = /<!--[\s\S]*?-->/g;
+const HTML_TAG_REGEX = /<[^>]*>/g;
+const NBSP_ENTITY_REGEX = /&nbsp;/gi;
+const DOUBLE_QUOTE_REGEX = /"/g;
+const COLLAPSE_WS_REGEX = /\s+/g;
+const WORD_START_REGEX = /\b\w/g;
+const DIGITS_REGEX = /\d+/;
+const TOTAL_CHAPTERS_REGEX = /totalChapters:\s*(\d+)/;
+const SOURCE_ID_REGEX = /sourceid=(\d+)/;
+const ALERT_CALL_REGEX = /alert\((.*?)\)/;
+const QUOTED_STRING_REGEX = /^(['"])(.*)\1$/;
+
+const NOVEL_STATUS_MAP: Record<string, string> = {
+  ongoing: NovelStatus.Ongoing,
+  hiatus: NovelStatus.OnHiatus,
+  dropped: NovelStatus.Cancelled,
+  cancelled: NovelStatus.Cancelled,
+  completed: NovelStatus.Completed,
+};
+
+enum ParsingState {
+  Idle,
+  Info,
+  Cover,
+  Author,
+  Genres,
+  Status,
+  Hidden,
+  Summary,
+  Stopped,
+  Chapter,
+  ChapterList,
+  NovelName,
+  NovelList,
+}
+
+const SPAN_TITLE_STATE: Record<string, ParsingState> = {
+  Genre: ParsingState.Genres,
+  Author: ParsingState.Author,
+  Status: ParsingState.Status,
+};
+
+const pickCoverAttr = (attribs: Record<string, string>): string | undefined => {
+  const a = attribs['data-src'];
+  if (a && !a.startsWith('data:')) return a;
+  const b = attribs['data-cfsrc'];
+  if (b && !b.startsWith('data:')) return b;
+  const c = attribs['data-original'];
+  if (c && !c.startsWith('data:')) return c;
+  const d = attribs.src;
+  if (d && !d.startsWith('data:')) return d;
+  return undefined;
+};
 
 const escapeMap: Record<string, string> = {
   '&': '&amp;',
@@ -59,6 +116,7 @@ type ReadNovelFullOptions = {
   chapterParam?: string;
   chapterFormat?: 'json';
   hasLocked?: boolean;
+  stripClasses?: string[];
   pageParam?: string;
   novelListing?: string;
   typeParam?: string;
@@ -135,11 +193,21 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
   searchInterval = 3400;
 
   private resolvePath(href: string): string {
-    return href.startsWith('/')
-      ? href.substring(1)
-      : href.startsWith('http')
-        ? new URL(href).pathname.substring(1)
-        : href;
+    if (href.startsWith('/')) return href.substring(1);
+    if (href.startsWith('http')) {
+      const schemeEnd = href.indexOf('://');
+      if (schemeEnd !== -1) {
+        const pathStart = href.indexOf('/', schemeEnd + 3);
+        if (pathStart === -1) return '';
+        let pathEnd = href.length;
+        const queryIdx = href.indexOf('?', pathStart + 1);
+        if (queryIdx !== -1 && queryIdx < pathEnd) pathEnd = queryIdx;
+        const hashIdx = href.indexOf('#', pathStart + 1);
+        if (hashIdx !== -1 && hashIdx < pathEnd) pathEnd = hashIdx;
+        return href.slice(pathStart + 1, pathEnd);
+      }
+    }
+    return href;
   }
 
   private resolveCover(cover?: string): string | undefined {
@@ -157,7 +225,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     notFoundCode?: PluginErrorCode,
   ): void {
     if (notFoundCode) {
-      const titleMatch = html.match(/<title[^>]*>([^<]*)<\/title>/i);
+      const titleMatch = html.match(TITLE_TAG_REGEX);
       const title = titleMatch ? titleMatch[1].trim() : '';
       if (title && NOT_FOUND_TITLE_REGEX.test(title)) {
         throw createPluginError(notFoundCode, { status: 404, url });
@@ -169,14 +237,14 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
   }
 
   private hasReadableContent(html: string): boolean {
-    if (/<img\b/i.test(html)) return true;
+    if (IMG_TAG_REGEX.test(html)) return true;
     return (
       html
-        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
-        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
-        .replace(/<!--[\s\S]*?-->/g, '')
-        .replace(/<[^>]*>/g, '')
-        .replace(/&nbsp;/gi, ' ')
+        .replace(SCRIPT_TAG_REGEX, '')
+        .replace(STYLE_TAG_REGEX, '')
+        .replace(HTML_COMMENT_REGEX, '')
+        .replace(HTML_TAG_REGEX, '')
+        .replace(NBSP_ENTITY_REGEX, ' ')
         .trim().length > 0
     );
   }
@@ -227,6 +295,10 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
       json = JSON.parse(body);
     } catch {
       this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
+      throw createPluginError(PluginError.InvalidResponse, {
+        message: 'Source returned an unexpected chapter list.',
+        url: responseUrl,
+      });
     }
     if (!json || typeof json !== 'object' || Array.isArray(json)) {
       this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
@@ -245,6 +317,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     }
     const chapters: Plugin.ChapterItem[] = [];
     for (const item of payload.chapters) {
+      if (!item || typeof item !== 'object') continue;
       const rawName = item.chapter_name?.trim();
       const rawUrl = item.url?.trim();
       if (!rawName || !rawUrl) continue;
@@ -268,6 +341,10 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
       json = JSON.parse(body);
     } catch {
       this.throwIfErrorPage(body, responseUrl, PluginError.NovelNotFound);
+      throw createPluginError(PluginError.InvalidResponse, {
+        message: 'Source returned an unexpected chapter list.',
+        url: responseUrl,
+      });
     }
     if (
       !json ||
@@ -329,12 +406,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
         switch (name) {
           case 'img':
             {
-              const cover = [
-                attribs['data-src'],
-                attribs['data-cfsrc'],
-                attribs['data-original'],
-                attribs.src,
-              ].find(attr => attr && !attr.startsWith('data:'));
+              const cover = pickCoverAttr(attribs);
               const resolvedCover = this.resolveCover(cover);
               if (resolvedCover) {
                 tempNovel.cover = resolvedCover;
@@ -367,7 +439,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
         const state = currentState();
         if (name === 'a' && state === ParsingState.NovelName) {
           if (tempNovel.name && tempNovel.path) {
-            novels.push({ ...tempNovel } as Plugin.NovelItem);
+            novels.push(tempNovel as Plugin.NovelItem);
           }
           tempNovel = {};
           popState();
@@ -414,7 +486,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
       onclosetag: name => {
         if (name === 'a' && inChapter) {
           if (tempChapter.name && tempChapter.path) {
-            chapters.push({ ...tempChapter } as Plugin.ChapterItem);
+            chapters.push(tempChapter as Plugin.ChapterItem);
           }
           tempChapter = {};
           inChapter = false;
@@ -486,9 +558,12 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
             json.html,
             (page - 1) * pageSize,
           );
-          await this.sleep(150); // pacing delay — confirmed safe (zero 429s) across multiple runs/novels
+          const totalPages = Number(json.totalPage) || 1;
+          if (page < totalPages) {
+            await this.sleep(150); // pacing delay — confirmed safe (zero 429s) across multiple runs/novels
+          }
           return {
-            totalPages: Number(json.totalPage) || 1,
+            totalPages,
             chapters,
           };
         }
@@ -693,12 +768,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
             break;
           case 'img':
             if (state === ParsingState.Cover) {
-              const cover = [
-                attribs['data-src'],
-                attribs['data-cfsrc'],
-                attribs['data-original'],
-                attribs.src,
-              ].find(attr => attr && !attr.startsWith('data:'));
+              const cover = pickCoverAttr(attribs);
               const name = attribs.title;
               const resolvedCover = this.resolveCover(cover);
               if (resolvedCover) {
@@ -718,12 +788,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
             break;
           case 'span':
             if (state === ParsingState.Cover && attribs.title) {
-              const newState = {
-                'Genre': ParsingState.Genres,
-                'Author': ParsingState.Author,
-                'Status': ParsingState.Status,
-              }[attribs.title];
-
+              const newState = SPAN_TITLE_STATE[attribs.title];
               if (newState) pushState(newState);
             }
             if (attribs.class?.includes('disqus')) {
@@ -767,10 +832,13 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
       },
 
       ontext: data => {
+        const state = currentState();
+        if (state === ParsingState.Idle) return;
+
         const text = data.trim();
         if (!text) return;
 
-        switch (currentState()) {
+        switch (state) {
           case ParsingState.NovelName:
             novel.name = (novel.name || '') + text;
             break;
@@ -789,12 +857,16 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
           case ParsingState.Status:
             statusParts.push(text);
             break;
-          case ParsingState.Hidden:
+          case ParsingState.Hidden: {
             if (text.includes('window.chapterPagination')) {
-              totalChapter = Number(text.match(/totalChapters:\s*(\d+)/)![1])!;
+              const totalMatch = text.match(TOTAL_CHAPTERS_REGEX);
+              if (totalMatch) totalChapter = Number(totalMatch[1]);
             } else if (text.includes('sourceid')) {
-              novelId = text.match(/sourceid=(\d+)/)![1]!;
+              const sourceMatch = text.match(SOURCE_ID_REGEX);
+              if (sourceMatch) novelId = sourceMatch[1];
             }
+            break;
+          }
         }
       },
 
@@ -826,7 +898,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
           case 'a':
             if (state === ParsingState.Chapter) {
               if (tempChapter.name && tempChapter.path) {
-                chapters.push({ ...tempChapter } as Plugin.ChapterItem);
+                chapters.push(tempChapter as Plugin.ChapterItem);
               }
               tempChapter = {};
               popState();
@@ -914,17 +986,8 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
                 novel.genres = detail;
                 break;
               case 'status':
-                {
-                  const map: Record<string, string> = {
-                    ongoing: NovelStatus.Ongoing,
-                    hiatus: NovelStatus.OnHiatus,
-                    dropped: NovelStatus.Cancelled,
-                    cancelled: NovelStatus.Cancelled,
-                    completed: NovelStatus.Completed,
-                  };
-                  novel.status =
-                    map[detail.toLowerCase()] ?? NovelStatus.Unknown;
-                }
+                novel.status =
+                  NOVEL_STATUS_MAP[detail.toLowerCase()] ?? NovelStatus.Unknown;
                 break;
               default:
                 return;
@@ -932,7 +995,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
           });
 
           if (!novelId) {
-            const idMatch = novelPath.match(/\d+/);
+            const idMatch = novelPath.match(DIGITS_REGEX);
             novelId = idMatch ? idMatch[0] : null;
           }
         } else {
@@ -944,7 +1007,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
           novel.status = statusParts
             .join('')
             .toLowerCase()
-            .replace(/\b\w/g, char => char.toUpperCase());
+            .replace(WORD_START_REGEX, char => char.toUpperCase());
         }
         novel.summary = summaryParts.join('\n\n').trim();
       },
@@ -1042,7 +1105,10 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
               initialName = '';
               isLockedChapter = false;
               pushState(ParsingState.Chapter);
-            } else if (currentState() === ParsingState.Chapter) {
+            } else if (
+              this.options.hasLocked &&
+              currentState() === ParsingState.Chapter
+            ) {
               const cls = attribs.class || '';
               if (
                 cls.includes('chapter-tier-badge--premium') ||
@@ -1060,13 +1126,15 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
           },
 
           ontext: data => {
-            const text = data.trim();
             if (
-              currentState() === ParsingState.Chapter &&
-              !tempAjaxChapter.name &&
-              text
+              currentState() !== ParsingState.Chapter ||
+              tempAjaxChapter.name
             ) {
-              tempAjaxChapter.name += text;
+              return;
+            }
+            const text = data.trim();
+            if (text) {
+              tempAjaxChapter.name = text;
             }
           },
 
@@ -1090,9 +1158,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
                       ? `🔒 ${trimmedName}`
                       : trimmedName;
                   tempAjaxChapter.releaseTime = null;
-                  ajaxChapters.push({
-                    ...tempAjaxChapter,
-                  } as Plugin.ChapterItem);
+                  ajaxChapters.push(tempAjaxChapter as Plugin.ChapterItem);
                 }
               }
               tempAjaxChapter = {};
@@ -1141,6 +1207,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
       }
     }
 
+    const stripClasses = this.options.stripClasses;
     let depth: number;
     let depthHide: number;
     const chapterHtml: string[] = [];
@@ -1156,9 +1223,9 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     const parser = new Parser({
       onopentag(name, attribs) {
         const state = currentState();
-        const attrib = attribs.class?.trim();
         switch (state) {
-          case ParsingState.Idle:
+          case ParsingState.Idle: {
+            const attrib = attribs.class?.trim();
             if (
               attrib === 'txt' ||
               attribs.id === 'chr-content' ||
@@ -1168,27 +1235,32 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
               depth = 0;
             }
             break;
-          case ParsingState.Chapter:
-            if (name === 'sub' || name === 'iframe') {
+          }
+          case ParsingState.Chapter: {
+            const attrib = attribs.class?.trim();
+            const shouldHide =
+              name === 'sub' ||
+              name === 'iframe' ||
+              (name === 'div' &&
+                Boolean(
+                  attrib &&
+                  (attrib.includes('unlock-buttons') || attrib.includes('ads')),
+                )) ||
+              Boolean(
+                stripClasses &&
+                attrib &&
+                stripClasses.some(cls => attrib.includes(cls)),
+              );
+            if (shouldHide) {
               pushState(ParsingState.Hidden);
+              depthHide = 0;
             } else if (name === 'div') {
               depth++;
-              if (
-                attrib?.includes('unlock-buttons') ||
-                attrib?.includes('ads')
-              ) {
-                pushState(ParsingState.Hidden);
-                depthHide = 0;
-              }
             }
             break;
+          }
           case ParsingState.Hidden:
-            if (name === 'sub') {
-              // Allow nesting of hidden states if a sub is inside a div
-              pushState(ParsingState.Hidden);
-            } else if (name === 'div') {
-              depthHide++;
-            }
+            depthHide++;
             break;
           default:
             return;
@@ -1207,7 +1279,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
               if (val.trim() !== '') {
                 hasNonEmptyAttr = true;
               }
-              attrString += ` ${key}="${val.replace(/"/g, '&quot;')}"`;
+              attrString += ` ${key}="${val.replace(DOUBLE_QUOTE_REGEX, '&quot;')}"`;
             }
 
             if (!hasNonEmptyAttr) {
@@ -1215,7 +1287,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
               // eg: novel/rising-up-from-a-nobleman-to-intergalactic-warlord/chapter-184
               skipClosingTag = true;
               currentTagToSkip = name;
-              const uppercaseName = name.replace(/\b\w/g, char =>
+              const uppercaseName = name.replace(WORD_START_REGEX, char =>
                 char.toUpperCase(),
               );
               chapterHtml.push(
@@ -1230,7 +1302,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
 
       ontext(text) {
         if (currentState() === ParsingState.Chapter) {
-          chapterHtml.push(escapeHtml(text).replace(/\s+/g, ' '));
+          chapterHtml.push(escapeHtml(text).replace(COLLAPSE_WS_REGEX, ' '));
         }
       },
 
@@ -1238,15 +1310,11 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
         const state = currentState();
 
         if (state === ParsingState.Hidden) {
-          if (name === 'sub' || name === 'iframe') {
+          depthHide--;
+          if (depthHide < 0) {
             popState();
-          } else if (name === 'div') {
-            depthHide--;
-            if (depthHide < 0) {
-              popState();
-              depth--;
-            }
           }
+          return;
         }
 
         if (state !== ParsingState.Chapter) {
@@ -1266,6 +1334,7 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
           depth--;
           if (depth < 0) {
             pushState(ParsingState.Stopped);
+            parser.pause();
           }
         }
       },
@@ -1336,8 +1405,8 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     }
 
     // Check for alert error messages, ported over from cheerio
-    const rawAlert = html.match(/alert\((.*?)\)/)?.[1]?.trim() || '';
-    const alertText = rawAlert.replace(/^(['"])(.*)\1$/, '$2').trim();
+    const rawAlert = html.match(ALERT_CALL_REGEX)?.[1]?.trim() || '';
+    const alertText = rawAlert.replace(QUOTED_STRING_REGEX, '$2').trim();
     if (alertText) {
       const isRateLimit = ALERT_RATE_LIMIT_REGEX.test(alertText);
       throw createPluginError(
@@ -1360,20 +1429,4 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
     }
     return novels;
   }
-}
-
-enum ParsingState {
-  Idle,
-  Info,
-  Cover,
-  Author,
-  Genres,
-  Status,
-  Hidden,
-  Summary,
-  Stopped,
-  Chapter,
-  ChapterList,
-  NovelName,
-  NovelList,
 }
