@@ -55,15 +55,28 @@ class MeioNovel implements Plugin.PagePlugin {
     return path.split('#')[0] || undefined;
   }
 
-  private blockedError(message: string | undefined, url: string) {
-    return createPluginError(PluginError.RateLimited, {
-      status: 403,
-      url,
-      message:
-        'MeioNovel has temporarily blocked access' +
-        (message ? ': "' + message + '"' : '.') +
-        ' Wait a while, then open the site in WebView and try again.',
-    });
+  /** Parses a JSON body, throwing if it is the site's own block response. */
+  private parseBody(
+    text: string,
+    url: string,
+  ): Record<string, unknown> | undefined {
+    let data: Record<string, unknown>;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      return undefined;
+    }
+    if (data?.kode === 'diblokir') {
+      throw createPluginError(PluginError.RateLimited, {
+        status: 403,
+        url,
+        message:
+          'MeioNovel has temporarily blocked access' +
+          (typeof data.pesan === 'string' ? ': "' + data.pesan + '"' : '.') +
+          ' Wait a while, then open the site in WebView and try again.',
+      });
+    }
+    return data;
   }
 
   private lockedError(url: string) {
@@ -82,6 +95,7 @@ class MeioNovel implements Plugin.PagePlugin {
     const html = await res.text();
     // The Cloudflare check answers 403: report it as "open in WebView".
     assertNoChallenge(html, url, res.url);
+    this.parseBody(html, url);
     checkResponse(res, { notFoundCode });
     return html;
   }
@@ -106,18 +120,9 @@ class MeioNovel implements Plugin.PagePlugin {
       body: JSON.stringify(body),
     });
     const text = await res.text();
-    let data: Record<string, unknown> = {};
-    try {
-      data = JSON.parse(text);
-    } catch {
-      assertNoChallenge(text, endpoint, res.url);
-    }
-    if (data.kode === 'diblokir') {
-      throw this.blockedError(
-        typeof data.pesan === 'string' ? data.pesan : undefined,
-        endpoint,
-      );
-    }
+    const parsed = this.parseBody(text, endpoint);
+    if (!parsed) assertNoChallenge(text, endpoint, res.url);
+    const data = parsed || {};
     if (res.status === 419) {
       throw createPluginError(PluginError.InvalidResponse, {
         status: 419,
@@ -353,8 +358,11 @@ class MeioNovel implements Plugin.PagePlugin {
     // A free chapter's page always embeds a content token. Without one the
     // text is not offered to an anonymous reader (most likely a coin/Premium
     // chapter), so say so instead of returning an empty chapter.
-    if (!token || !contentUrl || !chapterId || !csrf) {
+    if (!token) {
       throw this.lockedError(url);
+    }
+    if (!contentUrl || !chapterId || !csrf) {
+      throw createPluginError(PluginError.InvalidResponse, { url });
     }
 
     let data: Record<string, unknown>;
@@ -364,10 +372,11 @@ class MeioNovel implements Plugin.PagePlugin {
         token,
       });
     } catch (error) {
-      const status = (error as { status?: number }).status;
-      const blocked =
-        (error as { code?: string }).code === PluginError.RateLimited;
-      if (!blocked && (status === 401 || status === 402 || status === 403)) {
+      const { code, status } = error as { code?: string; status?: number };
+      if (
+        code === PluginError.NetworkError &&
+        (status === 401 || status === 402 || status === 403)
+      ) {
         throw this.lockedError(url);
       }
       throw error;
