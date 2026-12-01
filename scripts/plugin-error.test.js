@@ -167,6 +167,88 @@ describe('@libs/pluginError', () => {
       () => assertNoChallenge('<title>Bot Verification</title>'),
       err => isPluginError(err) && err.code === PluginError.Captcha,
     );
+    assert.equal(
+      isChallengeHtml(
+        '<title>App</title>',
+        'https://lightnovelplus.com/ch1',
+        'https://play.google.com/store/apps/details?id=com.example',
+      ),
+      false,
+    );
+    assert.equal(
+      isChallengeHtml(
+        '<title>App</title>',
+        'https://lightnovelplus.com/ch1',
+        'https://apps.apple.com/us/app/example/id123',
+      ),
+      false,
+    );
+    assert.throws(
+      () =>
+        assertNoChallenge(
+          '<title>App</title>',
+          'https://lightnovelplus.com/ch1',
+          'https://play.google.com/store/apps/details?id=com.example',
+        ),
+      err =>
+        isPluginError(err) &&
+        err.code === PluginError.InvalidResponse &&
+        err.url === 'https://play.google.com/store/apps/details?id=com.example',
+    );
+    assert.throws(
+      () =>
+        assertNoChallenge(
+          '<title>App</title>',
+          'https://lightnovelplus.com/ch1',
+          'https://apps.apple.com/us/app/example/id123',
+        ),
+      err => isPluginError(err) && err.code === PluginError.InvalidResponse,
+    );
+    assert.equal(
+      isChallengeHtml(
+        '<title>App</title>',
+        'https://lightnovelplus.com/ch1',
+        'https://play.google.com',
+      ),
+      false,
+    );
+    assert.equal(
+      isChallengeHtml(
+        '<title>Just a moment...</title>',
+        undefined,
+        'https://play.google.com',
+      ),
+      false,
+    );
+    assert.equal(
+      isChallengeHtml(
+        '<title>App</title>',
+        'https://lightnovelplus.com/ch1',
+        'https://apps.apple.com',
+      ),
+      false,
+    );
+    assert.throws(
+      () =>
+        assertNoChallenge(
+          '<title>App</title>',
+          'https://lightnovelplus.com/ch1',
+          'https://play.google.com',
+        ),
+      err =>
+        isPluginError(err) &&
+        err.code === PluginError.InvalidResponse &&
+        err.url === 'https://play.google.com',
+    );
+    assert.throws(
+      () =>
+        assertNoChallenge(
+          '<title>App</title>',
+          'https://lightnovelplus.com/ch1',
+          'https://apps.apple.com',
+        ),
+      err => isPluginError(err) && err.code === PluginError.InvalidResponse,
+    );
   });
 });
 

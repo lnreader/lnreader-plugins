@@ -982,9 +982,10 @@ import {
   `createPluginError(options.notFoundCode, { status: 404 })` when `404` and `notFoundCode` is set).
   Pass `{ search: true }` when a search endpoint returns `404` for empty results (only `404` is
   skipped; other non-OK statuses still throw).
-- **`assertNoChallenge(html, requestUrl?, responseUrl?)`**: Throws `PluginError.Captcha` with
-  `status: 403` when challenge titles (`Just a moment...`, `Bot Verification`, Cloudflare) or
-  off-domain redirects are detected.
+- **`assertNoChallenge(html, requestUrl?, responseUrl?)`**: Throws `PluginError.InvalidResponse` when
+  `responseUrl` redirects to an app store (`play.google.com`, `apps.apple.com`), or
+  `PluginError.Captcha` with `status: 403` when challenge titles (`Just a moment...`,
+  `Bot Verification`, Cloudflare) or other off-domain redirects are detected.
 - **`createPluginError(code, { status?, message?, url? })`**: Creates an `Error` instance with
   `.code` and optional `.status`/`.url` properties attached.
 

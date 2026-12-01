@@ -3,7 +3,7 @@
 ## Navigation pointers
 
 - `CODING_STANDARDS.md` — coding, plugin, multisrc migration, and PR review standards (consult during review and before adding/migrating plugins).
-- `package.json` — authoritative scripts (`lint`, `format:check`, `build:compile`, `build:full`, `dev:start`, `check:plugin`, `check:sites`).
+- `package.json` — authoritative scripts (`lint`, `format:check`, `build:compile`, `build:full`, `dev:start`, `check:plugin`, `check:sites`, `test:plugin-error`, `test:live-check`).
 - `README.md`, `docs/quickstart.md`, `docs/docs.md`, `docs/testing.md`, `docs/plugin-template.ts` — setup, plugin API, live checker, and starter template.
 
 ## Repository map
@@ -26,6 +26,6 @@
 
 - **Hermes runtime**: Plugins compile for ES5/Hermes/React Native — use `@libs/fetch` (not `@/lib/fetch`) and avoid Node/browser-only globals.
 - **Host `@libs/*` whitelist**: `tsconfig.production.json` compiles with `"noResolve": true` (`"noCheck": true`), leaving `require("@libs/*")` calls unbundled for the Android host's `pluginManager.ts` whitelist; any new `@libs/*` module (such as `@libs/pluginError`) must either exist in the app's `packages` map or be inlined in `scripts/terser.js`.
-- **Finding multisrc plugins**: Search `plugins/multisrc/*/sources.json` by domain or ID; `plugins/<language>/` only holds generated `[generator]` files after `build:multisrc`.
+- **Finding multisrc plugins**: Search `plugins/multisrc/*/sources.json` by domain or ID; `plugins/<language>/` only holds generated `[generator]` files after `build:multisrc` (which strip spaces, hyphens, and dots from `sourceName`).
 - **Trailing slashes on migrated paths**: Multisrc generators such as Fictioneer produce `novelPath` values with trailing slashes (`novels/<slug>/`). Normalize leading and trailing slashes in `parseNovel` when migrating to standalone so existing library entries resolve cleanly.
 - **Validation**: Choose checks from `package.json` proportionate to the change. For standalone plugins, run `eslint`, `prettier --check`, `build:compile`, and `check:plugin -- plugins/<language>/<plugin>.ts`. In `check:plugin`, `FAIL` requires investigation while `INCONCLUSIVE` usually indicates remote site blocking or downtime.
