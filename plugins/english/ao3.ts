@@ -392,6 +392,18 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
     });
 
     if (chapterItems.length === 0) {
+      // Anything without a work title is not a work page. AO3 serves the adult
+      // interstitial, a login notice and a rate-limit notice with HTTP 200, and
+      // the app stores whatever a parser returns: a novel saved with no
+      // chapters can never be opened again, because the stored row stops the
+      // novel screen from fetching. A real one-shot keeps its work title, so it
+      // still gets the single-chapter fallback below.
+      if (!loadedCheerio('h2.title').length) {
+        throw createPluginError(PluginError.InvalidResponse, {
+          status: 200,
+          message: 'AO3 returned a page with no work title or chapter list',
+        });
+      }
       const releaseTimeText = loadedCheerio('.wrapper dd.published')
         .text()
         .trim();
@@ -406,6 +418,19 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
 
     novel.chapters = chapterItems;
     return novel;
+  }
+
+  /**
+   * AO3 has no paged chapter list, so any page is the whole list. The app asks
+   * for a page when a novel it already knows about has no chapters stored (for
+   * example a row written by an older plugin version from an interstitial or a
+   * rate-limit page); answering with the real chapters repairs that novel on
+   * the next open instead of failing with "Could not fetch chapters".
+   */
+  async parsePage(novelPath: string, page: string): Promise<Plugin.SourcePage> {
+    void page;
+    const novel = await this.parseNovel(novelPath);
+    return { chapters: novel.chapters || [] };
   }
 
   async parseChapter(chapterUrl: string): Promise<string> {
