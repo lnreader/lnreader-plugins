@@ -1201,19 +1201,19 @@ export class ReadNovelFullPlugin implements Plugin.PluginBase {
           }
           case ParsingState.Chapter: {
             const attrib = attribs.class?.trim();
+            const isHiddenDiv =
+              name === 'div' &&
+              !!attrib &&
+              (attrib.includes('unlock-buttons') || attrib.includes('ads'));
+            const isStrippedClass =
+              !!stripClasses &&
+              !!attrib &&
+              stripClasses.some(cls => attrib.includes(cls));
             const shouldHide =
               name === 'sub' ||
               name === 'iframe' ||
-              (name === 'div' &&
-                Boolean(
-                  attrib &&
-                  (attrib.includes('unlock-buttons') || attrib.includes('ads')),
-                )) ||
-              Boolean(
-                stripClasses &&
-                attrib &&
-                stripClasses.some(cls => attrib.includes(cls)),
-              );
+              isHiddenDiv ||
+              isStrippedClass;
             if (shouldHide) {
               pushState(ParsingState.Hidden);
               depthHide = 0;
