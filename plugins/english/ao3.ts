@@ -13,6 +13,8 @@ const tagAutocompletePaths: Record<string, string> = {
   characters: 'character',
   relationships: 'relationship',
   additionalTags: 'freeform',
+  // The exclude box accepts any tag type; autocomplete searches freeform only.
+  excludedTags: 'freeform',
 };
 
 function setTagNames(
@@ -219,6 +221,9 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
     setTagNames(params, 'character_names', filters.characters.value);
     setTagNames(params, 'relationship_names', filters.relationships.value);
     setTagNames(params, 'freeform_names', filters.additionalTags.value);
+    // AO3's search form has an exclude box next to every tag field; the plugin
+    // only ever sent the include half.
+    setTagNames(params, 'excluded_tag_names', filters.excludedTags.value);
     if (filters.singlechap.value) {
       params.set('work_search[single_chapter]', '1');
     }
@@ -818,6 +823,12 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
     additionalTags: {
       value: [],
       label: 'Additional Tags',
+      type: FilterTypes.MultiText,
+      autocomplete: true,
+    },
+    excludedTags: {
+      value: [],
+      label: 'Exclude Tags',
       type: FilterTypes.MultiText,
       autocomplete: true,
     },
