@@ -1,0 +1,49 @@
+name: Plugin Error Tests
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - src/lib/pluginError.ts
+      - src/libs/pluginError.ts
+      - src/types/constants.ts
+      - scripts/terser.js
+      - scripts/live-check-plugin.js
+      - scripts/live-check-plugin.test.js
+      - scripts/plugin-error.test.js
+      - package.json
+      - .github/workflows/plugin-error-test.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plugin-error-tests:
+    name: Plugin Error Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Run Plugin Error Tests
+        run: npm run test:plugin-error
+
+      - name: Run Live Check Tooling Tests
+        run: npm run test:live-check
