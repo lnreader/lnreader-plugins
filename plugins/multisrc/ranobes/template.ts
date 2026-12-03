@@ -31,7 +31,7 @@ export class RanobesPlugin implements Plugin.PluginBase {
     this.name = metadata.sourceName;
     this.icon = 'multisrc/ranobes/ranobes/icon.png';
     this.site = metadata.sourceSite;
-    this.version = '2.0.3';
+    this.version = '2.0.4';
     this.options = metadata.options as RanobesOptions;
   }
 
