@@ -31,7 +31,7 @@ export class RanobesPlugin implements Plugin.PluginBase {
     this.name = metadata.sourceName;
     this.icon = 'multisrc/ranobes/ranobes/icon.png';
     this.site = metadata.sourceSite;
-    this.version = '2.0.3';
+    this.version = '2.0.4';
     this.options = metadata.options as RanobesOptions;
   }
 
@@ -410,9 +410,20 @@ export class RanobesPlugin implements Plugin.PluginBase {
     const to = Math.min(toc.total, size * page) - 1;
     if (from > to) return [];
 
-    // site page p holds newest-first positions [size * (p - 1), size * p)
-    const firstSitePage = Math.floor((toc.total - 1 - to) / size) + 1;
-    const lastSitePage = Math.floor((toc.total - 1 - from) / size) + 1;
+    // The newest website page may be partially filled.
+    // Subsequent website pages contain SITE_PAGE_SIZE chapters.
+    const newestCount = toc.newest.length;
+    if (!newestCount) {
+      throw new Error('No chapters on newest directory page');
+    }
+
+    const sitePageForPosition = (position: number): number =>
+      position < newestCount
+        ? 1
+        : 2 + Math.floor((position - newestCount) / size);
+
+    const firstSitePage = sitePageForPosition(toc.total - 1 - to);
+    const lastSitePage = sitePageForPosition(toc.total - 1 - from);
     const result: Plugin.ChapterItem[] = [];
 
     for (let sitePage = firstSitePage; sitePage <= lastSitePage; sitePage++) {
@@ -422,11 +433,22 @@ export class RanobesPlugin implements Plugin.PluginBase {
           ? toc.newest
           : (await this.fetchChapterList(toc.chaptersPath, sitePage)).chapters;
       list.forEach((chapter, position) => {
-        const index = toc.total - 1 - (size * (sitePage - 1) + position);
+        const siteOffset =
+          sitePage === 1 ? 0 : newestCount + size * (sitePage - 2);
+        const index = toc.total - 1 - (siteOffset + position);
         if (index >= from && index <= to) result[index - from] = chapter;
       });
     }
-    return result.filter(chapter => chapter);
+    if (
+      result.length !== to - from + 1 ||
+      Array.from({ length: to - from + 1 }, (_, index) => result[index]).some(
+        chapter => !chapter,
+      )
+    ) {
+      throw new Error('Incomplete Ranobes chapter page');
+    }
+
+    return result;
   }
 
   // re-reads the newest page and counts the chapters published since
@@ -457,19 +479,29 @@ export class RanobesPlugin implements Plugin.PluginBase {
 
   async buildToc(novelPath: string, chaptersPath: string): Promise<Toc> {
     const first = await this.fetchChapterList(chaptersPath, 1);
-    // every site page but the last one is full (25 chapters on both sites)
-    const pageSize =
-      first.pagesCount > 1 ? first.chapters.length : SITE_PAGE_SIZE;
-    const lastPageCount =
-      first.pagesCount > 1
-        ? (await this.fetchChapterList(chaptersPath, first.pagesCount)).chapters
-            .length
-        : first.chapters.length;
+    const pageSize = SITE_PAGE_SIZE;
+    let total = first.totalCount;
+
+    if (total === undefined) {
+      const lastPageCount =
+        first.pagesCount > 1
+          ? (await this.fetchChapterList(chaptersPath, first.pagesCount))
+              .chapters.length
+          : first.chapters.length;
+
+      total =
+        first.pagesCount > 1
+          ? first.chapters.length +
+            Math.max(0, first.pagesCount - 2) * SITE_PAGE_SIZE +
+            lastPageCount
+          : first.chapters.length;
+    }
+
     const toc: Toc = {
       novelPath,
       chaptersPath,
       pageSize,
-      total: pageSize * (first.pagesCount - 1) + lastPageCount,
+      total,
       newest: first.chapters,
     };
     this.tocCache[novelPath] = toc;
@@ -480,7 +512,11 @@ export class RanobesPlugin implements Plugin.PluginBase {
   async fetchChapterList(
     chaptersPath: string,
     sitePage: number,
-  ): Promise<{ chapters: Plugin.ChapterItem[]; pagesCount: number }> {
+  ): Promise<{
+    chapters: Plugin.ChapterItem[];
+    pagesCount: number;
+    totalCount?: number;
+  }> {
     const pageBody = await this.safeFecth(
       this.site + chaptersPath + '/page/' + sitePage,
     );
@@ -495,9 +531,16 @@ export class RanobesPlugin implements Plugin.PluginBase {
     const fixDate = this.parseDate;
 
     let dataJson: {
-      pages_count: string;
+      pages_count?: string | number;
+      count_all?: string | number;
       chapters: ChapterEntry[];
-    } = { pages_count: '', chapters: [] };
+    } = { chapters: [] };
+
+    // Modern Ranobes pages store chapter data in an embedded JSON element.
+    const embeddedJson = parseHTML(pageBody)('#chapters-data').text().trim();
+    if (embeddedJson) {
+      dataJson = JSON.parse(embeddedJson);
+    }
 
     const parser = new Parser({
       onopentag(name, attribs) {
@@ -517,7 +560,7 @@ export class RanobesPlugin implements Plugin.PluginBase {
       },
       ontext(data) {
         if (isChapterDate) tempchapter.releaseTime = fixDate(data.trim());
-        if (isScript) {
+        if (isScript && !embeddedJson) {
           if (data.includes('window.__DATA__ =')) {
             dataJson = JSON.parse(data.replace('window.__DATA__ =', ''));
           }
@@ -558,11 +601,16 @@ export class RanobesPlugin implements Plugin.PluginBase {
       .slice(1)
       .map(rest => parseInt(rest, 10) || 1);
     const pagesCount = Math.max(
-      parseInt(dataJson.pages_count, 10) || 1,
+      Number(dataJson.pages_count) || 1,
       sitePage,
       ...pageLinks,
     );
-    return { chapters, pagesCount };
+    const reportedTotal = Number(dataJson.count_all);
+    const totalCount =
+      Number.isSafeInteger(reportedTotal) && reportedTotal > 0
+        ? reportedTotal
+        : undefined;
+    return { chapters, pagesCount, totalCount };
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
