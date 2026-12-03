@@ -41,7 +41,7 @@ class Dragonholic implements Plugin.PluginBase {
 
   pluginSettings = {
     hideLocked: {
-      value: '',
+      value: false,
       label: 'Hide locked chapters',
       type: 'Switch',
     },
