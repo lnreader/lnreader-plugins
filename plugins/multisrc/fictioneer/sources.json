@@ -77,5 +77,13 @@
         "novelSummary": "div.illusia-single-story__description"
       }
     }
+  },
+  {
+    "id": "DDL.com",
+    "sourceSite": "https://www.divinedaolibrary.com/",
+    "sourceName": "Divine Dao Library",
+    "options": {
+      "browsePage": "stories"
+    }
   }
 ]
