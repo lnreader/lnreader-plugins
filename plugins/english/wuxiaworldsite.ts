@@ -33,6 +33,8 @@ import { load as parseHTML } from 'cheerio';
  */
 const SITE = 'https://wuxiaworld.site/';
 const PARALLEL = 4;
+/** Upper bound on chapter-list pages (the largest novel seen needs far fewer). */
+const MAX_LIST_PAGES = 1000;
 
 type ListedNovel = { slug?: string; title?: string; coverImage?: string };
 type ListedChapter = {
@@ -383,7 +385,14 @@ class WuxiaWorldSitePlugin implements Plugin.PluginBase {
     const listUrl = (page: number) =>
       SITE + path + '/chapters' + (page > 1 ? '?page=' + page : '');
     const first = flight(await this.fetchHtml(listUrl(1)));
+    // A missing or zero count means one page; a huge one is a broken answer.
     const pages = Number(valueOf(first, 'totalPages')) || 1;
+    if (!Number.isInteger(pages) || pages < 1 || pages > MAX_LIST_PAGES) {
+      throw createPluginError(PluginError.InvalidResponse, {
+        message: `WuxiaWorld.Site gave an unusable chapter page count (${pages}).`,
+        url: listUrl(1),
+      });
+    }
     const lists: unknown[] = [valueOf(first, 'chapters')];
     const todo: number[] = [];
     for (let p = 2; p <= pages; p++) todo.push(p);
