@@ -47,8 +47,13 @@ type SeriesResponse = {
 type ZipEntry = {
   method: number;
   compressedSize: number;
+  uncompressedSize: number;
   offset: number;
 };
+
+/** Per-entry and whole-chapter caps, so a compressed EPUB cannot exhaust memory. */
+const MAX_DECOMPRESSED_BYTES = 8 * 1024 * 1024;
+const MAX_CHAPTER_HTML = 4 * 1024 * 1024;
 
 const LENGTH_BASE = [
   3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67,
@@ -97,7 +102,14 @@ const FIXED_DISTANCES = buildHuffman(new Array<number>(30).fill(5));
 
 /** Raw DEFLATE (RFC 1951) decoder. Hermes has no DecompressionStream. */
 const inflate = (input: Uint8Array, expectedSize: number): Uint8Array => {
-  let out = new Uint8Array(expectedSize > 0 ? expectedSize : input.length * 4);
+  if (expectedSize > MAX_DECOMPRESSED_BYTES) {
+    throw new Error('Decompressed data exceeded the size limit');
+  }
+  const initial =
+    expectedSize > 0
+      ? expectedSize
+      : Math.min(Math.max(input.length * 4, 1), MAX_DECOMPRESSED_BYTES);
+  let out = new Uint8Array(initial);
   let outPos = 0;
   let inPos = 0;
   let bitBuf = 0;
@@ -132,8 +144,16 @@ const inflate = (input: Uint8Array, expectedSize: number): Uint8Array => {
   };
 
   const ensure = (extra: number) => {
+    if (outPos + extra > MAX_DECOMPRESSED_BYTES) {
+      throw new Error('Decompressed data exceeded the size limit');
+    }
     if (outPos + extra <= out.length) return;
-    const grown = new Uint8Array(Math.max(out.length * 2, outPos + extra));
+    const grown = new Uint8Array(
+      Math.min(
+        Math.max(out.length * 2, outPos + extra),
+        MAX_DECOMPRESSED_BYTES,
+      ),
+    );
     grown.set(out);
     out = grown;
   };
@@ -278,6 +298,7 @@ class ZipArchive {
       this.entries[name] = {
         method: this.view.getUint16(pos + 10, true),
         compressedSize: this.view.getUint32(pos + 20, true),
+        uncompressedSize: this.view.getUint32(pos + 24, true),
         offset: this.view.getUint32(pos + 42, true),
       };
       pos += 46 + nameLength + extraLength + commentLength;
@@ -291,7 +312,14 @@ class ZipArchive {
     const extraLength = this.view.getUint16(entry.offset + 28, true);
     const start = entry.offset + 30 + nameLength + extraLength;
     const data = this.bytes.subarray(start, start + entry.compressedSize);
-    const raw = entry.method === 0 ? data : inflate(data, 0);
+    if (
+      (entry.method === 0 ? data.length : entry.uncompressedSize) >
+      MAX_DECOMPRESSED_BYTES
+    ) {
+      throw new Error('Decompressed data exceeded the size limit');
+    }
+    const raw =
+      entry.method === 0 ? data : inflate(data, entry.uncompressedSize);
     return decodeUtf8(raw);
   }
 }
@@ -346,7 +374,7 @@ class BunkobonPlugin implements Plugin.PluginBase {
   name = 'Bunkobon';
   icon = 'src/en/bunkobon/icon.png';
   site = 'https://bunkobon.moe';
-  version = '1.0.0';
+  version = '1.0.1';
 
   filters = {
     cat: {
@@ -512,6 +540,7 @@ class BunkobonPlugin implements Plugin.PluginBase {
     });
 
     const sections: string[] = [];
+    let chapterSize = 0;
     $opf('spine > itemref').each((_, el) => {
       const href = manifest[$opf(el).attr('idref') || ''];
       if (!href || $opf(el).attr('linear') === 'no') return;
@@ -521,7 +550,16 @@ class BunkobonPlugin implements Plugin.PluginBase {
       // Illustrations are separate binary files inside the EPUB; they are
       // left out to keep the chapter small enough for the reader.
       $('script, style, img, svg, image').remove();
-      if ($('body').text().trim()) sections.push($('body').html() || '');
+      if (!$('body').text().trim()) return;
+      const html = $('body').html() || '';
+      chapterSize += html.length;
+      if (chapterSize > MAX_CHAPTER_HTML) {
+        throw createPluginError(PluginError.InvalidResponse, {
+          url,
+          message: 'Chapter text exceeded the size limit',
+        });
+      }
+      sections.push(html);
     });
 
     if (!sections.length) {
