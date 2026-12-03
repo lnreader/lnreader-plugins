@@ -380,7 +380,9 @@ class BoonNovel implements Plugin.PluginBase {
     return sorted.map(b => toNovelItem(b));
   }
 
-  async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
+  async parseNovel(
+    novelPath: string,
+  ): Promise<Plugin.SourceNovel & { totalPages: number }> {
     const bookId = parseNovelPath(novelPath);
     const detail = parseBookDetail(
       await fetchJson(
@@ -394,7 +396,7 @@ class BoonNovel implements Plugin.PluginBase {
         'Failed to load chapter list',
       ),
     );
-    const novel: Plugin.SourceNovel = {
+    const novel: Plugin.SourceNovel & { totalPages: number } = {
       path: novelPath,
       name: detail.title,
       author: detail.author ? detail.author : undefined,

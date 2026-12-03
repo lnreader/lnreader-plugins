@@ -134,7 +134,7 @@ class RoyalRoad implements Plugin.PluginBase {
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const html = await this.fetchHtml(this.site + novelPath);
-    const novel: Partial<Plugin.SourceNovel> = {
+    const novel: Partial<Plugin.SourceNovel & { totalPages: number }> = {
       path: novelPath,
     };
     const baseUrl = this.site;
