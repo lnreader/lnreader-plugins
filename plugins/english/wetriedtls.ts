@@ -2,6 +2,7 @@ import { fetchText } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
 import { Filters, FilterTypes } from '@libs/filterInputs';
+import { storage } from '@libs/storage';
 
 const API = 'https://api.wetriedtls.com';
 
@@ -205,10 +206,7 @@ function decodeAttrEntities(s: string): string {
  * java<TAB>script:-style smuggling are all caught.
  */
 function isScriptUrl(url: string): boolean {
-  const norm = decodeAttrEntities(url).replace(
-    /[\s\u0000-\u001f\u007f]+/g,
-    '',
-  );
+  const norm = decodeAttrEntities(url).replace(/[\s\u0000-\u001f\u007f]+/g, '');
   return /^(javascript|vbscript):/i.test(norm);
 }
 
@@ -530,7 +528,15 @@ class WeTriedTLS implements Plugin.PluginBase {
   name = 'We Tried TLS';
   icon = 'src/en/wetriedtls/icon.png';
   site = SITE;
-  version = '1.0.6';
+  version = '1.1.0';
+
+  pluginSettings = {
+    hideLocked: {
+      value: '',
+      label: 'Hide locked chapters',
+      type: 'Switch',
+    },
+  };
 
   // Novel/chapter titles behind each chapter path, recorded by parseNovel.
   // parseChapter passes them to parseChapterContent so the site's repeated
@@ -589,7 +595,9 @@ class WeTriedTLS implements Plugin.PluginBase {
       // lastPage to 1 and parseNovel would return an incomplete chapter
       // list as though it were complete. Fail loudly instead.
       if (!json || !json.trim())
-        throw new Error('Failed to load the chapter list (page ' + pageNo + ')');
+        throw new Error(
+          'Failed to load the chapter list (page ' + pageNo + ')',
+        );
       const page = parseChapterList(json);
       lastPage = page.lastPage;
       for (const c of page.items) all.push(c);
@@ -623,9 +631,11 @@ class WeTriedTLS implements Plugin.PluginBase {
 
     const seen: Record<string, boolean> = {};
     const chapters: Plugin.ChapterItem[] = [];
+    const hideLocked = storage.get('hideLocked');
     all
       .filter(c => {
         if (!c.slug || seen[c.slug]) return false;
+        if (c.locked && hideLocked) return false;
         seen[c.slug] = true;
         return true;
       })
