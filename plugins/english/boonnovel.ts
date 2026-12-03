@@ -361,7 +361,7 @@ class BoonNovel implements Plugin.PluginBase {
   name = 'BoonNovel';
   icon = 'src/en/boonnovel/icon.png';
   site = 'https://reader.boondollars.com';
-  version = '1.0.0';
+  version = '1.0.1';
 
   async popularNovels(
     pageNo: number,
@@ -380,7 +380,9 @@ class BoonNovel implements Plugin.PluginBase {
     return sorted.map(b => toNovelItem(b));
   }
 
-  async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
+  async parseNovel(
+    novelPath: string,
+  ): Promise<Plugin.SourceNovel & { totalPages: number }> {
     const bookId = parseNovelPath(novelPath);
     const detail = parseBookDetail(
       await fetchJson(
@@ -394,7 +396,7 @@ class BoonNovel implements Plugin.PluginBase {
         'Failed to load chapter list',
       ),
     );
-    const novel: Plugin.SourceNovel = {
+    const novel: Plugin.SourceNovel & { totalPages: number } = {
       path: novelPath,
       name: detail.title,
       author: detail.author ? detail.author : undefined,
@@ -402,6 +404,10 @@ class BoonNovel implements Plugin.PluginBase {
       status: mapStatus(detail.status),
       genres: detail.tags.length ? detail.tags.join(', ') : undefined,
       chapters: buildChapters(refs, bookId),
+      // The whole list is one page (what parsePage returns). Hosts that treat
+      // a plugin with parsePage as paged, such as Nekori, need a whole
+      // totalPages >= 1 and refuse the novel without it.
+      totalPages: 1,
     };
     if (detail.cover !== undefined) novel.cover = detail.cover;
     return novel;
