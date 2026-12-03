@@ -299,8 +299,11 @@ function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-/** The chapter body: a JSON string array followed by translatorNotes. */
-const BODY_RE = /"body":\[\"([\s\S]*?)\"\],\"translatorNotes\"/;
+/**
+ * The chapter body: a JSON array of {kind, lines} blocks followed by
+ * translatorNotes, e.g. "body":[{"kind":"paragraph","lines":["..."]}].
+ */
+const BODY_RE = /"body":(\[\{[\s\S]*?\}\]),"translatorNotes"/;
 
 /**
  * True when THIS chapter's record says the chapter is locked. The flag
@@ -320,7 +323,10 @@ function isLockedChapter(
     ? bodyMatch.index + bodyMatch[0].length
     : flight.indexOf('"body":');
   if (from < 0) return false;
-  return /"locked":true/.test(flight.slice(from, from + 400));
+  // Only the chapter's own flag (the first after its body) counts, not a
+  // "locked":true of a later record within the window.
+  const own = /"locked":(true|false)/.exec(flight.slice(from, from + 400));
+  return own !== null && own[1] === 'true';
 }
 
 /**
@@ -334,10 +340,26 @@ function parseChapterPage(flight: string): string | null {
   if (!m) return null;
   let parsedBody: unknown;
   try {
-    parsedBody = JSON.parse('["' + m[1] + '"]');
+    parsedBody = JSON.parse(m[1]);
   } catch {
     return null;
   }
+  if (!Array.isArray(parsedBody)) return null;
+  // Each block becomes one paragraph, its lines joined by line breaks. A
+  // block of another kind is kept when it has lines.
+  const blocks: unknown[] = parsedBody;
+  parsedBody = blocks.map(block => {
+    const lines =
+      block && typeof block === 'object' && 'lines' in block
+        ? (block as { lines: unknown }).lines
+        : null;
+    if (!Array.isArray(lines)) return null;
+    return lines
+      .filter((l): l is string => typeof l === 'string')
+      .map(l => l.trim())
+      .filter(l => l.length > 0)
+      .join('\n');
+  });
   if (!Array.isArray(parsedBody)) return null;
   // Body members are strings by contract, but the array comes from the
   // page: one non-string member used to throw out of the .map below
@@ -348,7 +370,9 @@ function parseChapterPage(flight: string): string | null {
     .map(p => p.trim())
     .filter(p => p.length > 0 && !/Advance chapters at Nightjar Reads/.test(p));
   if (paras.length === 0) return null;
-  return paras.map(p => '<p>' + escapeHtml(p) + '</p>').join('\n');
+  return paras
+    .map(p => '<p>' + escapeHtml(p).replace(/\n/g, '<br>') + '</p>')
+    .join('\n');
 }
 
 /**
@@ -409,7 +433,7 @@ class NightjarReads implements Plugin.PluginBase {
   name = 'Nightjar Reads';
   icon = 'src/en/nightjarreads/icon.png';
   site = 'https://nightjarreads.com';
-  version = '1.0.0';
+  version = '1.0.1';
 
   async popularNovels(pageNo: number): Promise<Plugin.NovelItem[]> {
     if (pageNo > 1) return [];
