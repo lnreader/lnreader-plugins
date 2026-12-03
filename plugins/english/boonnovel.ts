@@ -361,7 +361,7 @@ class BoonNovel implements Plugin.PluginBase {
   name = 'BoonNovel';
   icon = 'src/en/boonnovel/icon.png';
   site = 'https://reader.boondollars.com';
-  version = '1.0.0';
+  version = '1.0.1';
 
   async popularNovels(
     pageNo: number,
@@ -402,6 +402,10 @@ class BoonNovel implements Plugin.PluginBase {
       status: mapStatus(detail.status),
       genres: detail.tags.length ? detail.tags.join(', ') : undefined,
       chapters: buildChapters(refs, bookId),
+      // The whole list is one page (what parsePage returns). Hosts that treat
+      // a plugin with parsePage as paged, such as Nekori, need a whole
+      // totalPages >= 1 and refuse the novel without it.
+      totalPages: 1,
     };
     if (detail.cover !== undefined) novel.cover = detail.cover;
     return novel;

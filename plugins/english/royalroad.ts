@@ -9,7 +9,7 @@ import { storage } from '@libs/storage';
 class RoyalRoad implements Plugin.PluginBase {
   id = 'royalroad';
   name = 'Royal Road';
-  version = '2.3.4';
+  version = '2.3.5';
   icon = 'src/en/royalroad/icon.png';
   site = 'https://www.royalroad.com/';
 
@@ -289,6 +289,13 @@ class RoyalRoad implements Plugin.PluginBase {
         }
 
         novel.chapters = parseChapters(scriptContentParts.join(''));
+        // The whole list is one page, which is what parsePage('1') returns.
+        // Hosts that treat a plugin with parsePage as paged, such as Nekori,
+        // refuse a novel without a whole totalPages >= 1. With volume view on,
+        // the chapters carry volume titles as pages and are left as they are.
+        if (!novel.chapters.some(chapter => chapter.page)) {
+          novel.totalPages = 1;
+        }
       },
     });
 
