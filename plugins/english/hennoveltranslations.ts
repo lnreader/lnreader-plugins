@@ -42,9 +42,9 @@ function sanitizeChapter(html: string, base: string): string {
 class HenNovelTranslations implements Plugin.PluginBase {
   id = 'hennoveltranslations';
   name = 'Hen Novel Translations';
-  site = 'https://hennoveltranslations.org';
+  site = 'https://hennoveltranslations.com';
   icon = 'src/en/hennoveltranslations/icon.png';
-  version = '1.0.2';
+  version = '1.0.4';
 
   private async html(path: string) {
     const response = await fetchApi(this.resolveUrl(path));
@@ -66,14 +66,14 @@ class HenNovelTranslations implements Plugin.PluginBase {
     if (page !== 1) return [];
     const $ = await this.document('/');
     const novels: Plugin.NovelItem[] = [];
-    $('.book-item-feature').each((_, element) => {
+    $('article.hr-panel').each((_, element) => {
       const card = $(element);
-      const title = card.find('.book-title a');
-      const href = title.attr('href');
-      if (!href || !title.text().trim()) return;
+      const title = card.find('h2').first().text().trim();
+      const href = card.find('a.hr-cover').first().attr('href');
+      if (!href || !title) return;
       const image = card.find('img').first();
       novels.push({
-        name: title.text().trim(),
+        name: title,
         path: new URL(this.resolveUrl(href)).pathname,
         cover: image.attr('data-src') || image.attr('src'),
       });
@@ -140,16 +140,18 @@ class HenNovelTranslations implements Plugin.PluginBase {
         );
       const url = new URL(this.resolveUrl(link.attr('href')!));
       const postId = url.searchParams.get('p');
-      const chapterPath = url.pathname.startsWith('/episodes/')
-        ? url.pathname
-        : url.pathname === '/' &&
-            url.searchParams.get('post_type') === 'episodes' &&
-            postId &&
-            /^\d+$/.test(postId) &&
-            Number.isSafeInteger(Number(postId)) &&
-            Number(postId) > 0
-          ? `/?post_type=episodes&p=${Number(postId)}`
-          : undefined;
+      const chapterPath =
+        url.pathname.startsWith('/episodes/') ||
+        url.pathname.startsWith('/archives/episodes/')
+          ? url.pathname
+          : url.pathname === '/' &&
+              url.searchParams.get('post_type') === 'episodes' &&
+              postId &&
+              /^\d+$/.test(postId) &&
+              Number.isSafeInteger(Number(postId)) &&
+              Number(postId) > 0
+            ? `/?post_type=episodes&p=${Number(postId)}`
+            : undefined;
       if (!chapterPath || seen[chapterPath])
         throw new Error(
           'Hen Novel Translations: an invalid or repeated free chapter was returned.',
@@ -218,6 +220,11 @@ class HenNovelTranslations implements Plugin.PluginBase {
     const url = new URL(path, this.site);
     if (url.origin !== this.site)
       throw new Error('Hen Novel Translations: invalid page address.');
+    if (
+      url.pathname === '/novels/surviving-the-game-as-a-barbarian/' ||
+      url.pathname === '/novels/surviving-the-game-as-a-barbarian'
+    )
+      url.pathname = '/novels/sgb/';
     return url.href;
   }
 }
