@@ -23,6 +23,11 @@ Review-time standards for LNReader plugins and repository tooling. Automated che
   2. Move `public/static/multisrc/<generator>/<id>/icon.png` to `public/static/src/<short-language-code>/<id>/icon.png`.
   3. Preserve `id`, support legacy `resolveUrl`/trailing-slash paths, and bump the major `version`.
 
+## GitHub workflows & scripts
+
+- **Managed label reconciliation & concurrency**: Workflows triggered on `issues.edited` or `issues.labeled` that apply managed labels (`language: *`, `plugin: *`, `severity: *`) must reconcile (`add`/`remove`) against an explicit `MANAGED_*_LABELS` set rather than issuing add-only `POST /labels` calls, and set `concurrency.cancel-in-progress: false` when filtered events could otherwise cancel an active sync.
+- **Shared issue parsing**: Share form/section/plugin-matching helpers via `issue-parsing.cjs`.
+
 ## Naming & scope
 
 - **camelCase**: Use `camelCase` for plugin variables, properties, methods, and function parameters. Fields on type aliases that mirror external JSON/API/RSC schemas (e.g., `chapter_number`, `published_at`) are exempt.
