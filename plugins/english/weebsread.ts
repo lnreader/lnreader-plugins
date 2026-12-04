@@ -364,7 +364,13 @@ class WeebsReadPlugin implements Plugin.PluginBase {
         url,
       });
     }
-    content.find('script, style, noscript, ins, iframe, button, form').remove();
+    // Embedded documents and page-level tags can run script or reroute links.
+    content
+      .find(
+        'script, style, noscript, ins, iframe, frame, frameset, object, embed, ' +
+          'applet, svg, math, template, base, meta, link, button, form',
+      )
+      .remove();
     content.find('*').each((_, el) => {
       for (const attr of Object.keys(el.attribs)) {
         if (/^on/i.test(attr) || isUnsafeUrl(el.attribs[attr])) {
