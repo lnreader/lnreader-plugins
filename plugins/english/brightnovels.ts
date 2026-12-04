@@ -253,10 +253,16 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
     pageNo: number,
   ): Promise<Plugin.NovelItem[]> {
     if (pageNo > 1) return []; // the site's search has one page
-    const res = await this.fetchJson<{ data?: { series?: SiteNovel[] } }>(
-      SITE + 'api/search?query=' + encodeURIComponent(searchTerm),
-    );
-    return (res.data?.series || []).map(mapNovel);
+    const url = SITE + 'api/search?query=' + encodeURIComponent(searchTerm);
+    const res = await this.fetchJson<{ data?: { series?: SiteNovel[] } }>(url);
+    const series = res.data?.series;
+    if (!Array.isArray(series)) {
+      throw createPluginError(PluginError.InvalidResponse, {
+        message: 'Bright Novels returned no search results list.',
+        url,
+      });
+    }
+    return series.map(mapNovel);
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
@@ -266,14 +272,18 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
     if (!series || !series.title) {
       throw createPluginError(PluginError.NovelNotFound, { url: SITE + path });
     }
-    const list = await this.fetchJson<{ chapters?: SiteChapter[] }>(
-      SITE + path + '/chapters',
-    );
-    const raw = Array.isArray(list.chapters)
-      ? list.chapters
-      : Array.isArray(props.allChapters)
-        ? (props.allChapters as SiteChapter[])
-        : [];
+    const listUrl = SITE + path + '/chapters';
+    const list = await this.fetchJson<{ chapters?: SiteChapter[] }>(listUrl);
+    let raw: SiteChapter[];
+    if (Array.isArray(list.chapters)) raw = list.chapters;
+    else if (Array.isArray(props.allChapters)) {
+      raw = props.allChapters as SiteChapter[];
+    } else {
+      throw createPluginError(PluginError.InvalidResponse, {
+        message: 'Bright Novels returned no chapter list.',
+        url: listUrl,
+      });
+    }
     const hideLocked = storage.get('hideLocked');
     const chapters: Plugin.ChapterItem[] = [];
     for (const c of raw) {
