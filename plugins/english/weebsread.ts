@@ -26,6 +26,22 @@ import { load as parseHTML } from 'cheerio';
 const SITE = 'https://www.weebsread.com/';
 const PER_REQUEST = 150;
 const MAX_PAGES = 40;
+
+/**
+ * True for attribute values that would run script when the reader follows
+ * or loads them. Browsers ignore control characters and spaces inside a URL
+ * scheme (`java&#10;script:`), so those are dropped first; the parser has
+ * already decoded entities.
+ */
+function isUnsafeUrl(value: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  const url = value.replace(/[\u0000- \u007f]/g, '').toLowerCase();
+  return (
+    url.startsWith('javascript:') ||
+    url.startsWith('vbscript:') ||
+    (url.startsWith('data:') && !url.startsWith('data:image/'))
+  );
+}
 const STRUCTURE: Record<string, boolean> = {
   novel: true,
   chapter: true,
@@ -110,24 +126,43 @@ class WeebsReadPlugin implements Plugin.PluginBase {
     }
   }
 
-  /** Every entry of a feed, newest first, following its 150-entry pages. */
+  /**
+   * Every entry of a feed, newest first, following its 150-entry pages.
+   * Fails rather than return part of a feed: a chapter list that lost its
+   * older entries would otherwise look complete.
+   */
   private async allEntries(base: string): Promise<FeedEntry[]> {
     let entries: FeedEntry[] = [];
     for (let i = 0; i < MAX_PAGES; i++) {
-      const d = await this.json(
+      const url =
         base +
-          (base.includes('?') ? '&' : '?') +
-          'alt=json&orderby=published&max-results=' +
-          PER_REQUEST +
-          '&start-index=' +
-          (1 + entries.length),
-      );
-      const got = d.feed?.entry || [];
+        (base.includes('?') ? '&' : '?') +
+        'alt=json&orderby=published&max-results=' +
+        PER_REQUEST +
+        '&start-index=' +
+        (1 + entries.length);
+      const d = await this.json(url);
+      const total = parseInt(d.feed?.openSearch$totalResults?.$t ?? '', 10);
+      if (!d.feed || isNaN(total)) {
+        throw createPluginError(PluginError.InvalidResponse, {
+          message: "WeebsRead's feed gives no entry total.",
+          url,
+        });
+      }
+      const got = d.feed.entry || [];
       entries = entries.concat(got);
-      const total = parseInt(d.feed?.openSearch$totalResults?.$t || '0', 10);
-      if (!got.length || entries.length >= total) return entries;
+      if (entries.length >= total) return entries;
+      if (!got.length) {
+        throw createPluginError(PluginError.InvalidResponse, {
+          message: `WeebsRead's feed stopped at ${entries.length} of ${total} entries.`,
+          url,
+        });
+      }
     }
-    return entries;
+    throw createPluginError(PluginError.InvalidResponse, {
+      message: `WeebsRead's feed has more than ${MAX_PAGES * PER_REQUEST} entries.`,
+      url: base,
+    });
   }
 
   private async novelEntries(): Promise<FeedEntry[]> {
@@ -330,6 +365,13 @@ class WeebsReadPlugin implements Plugin.PluginBase {
       });
     }
     content.find('script, style, noscript, ins, iframe, button, form').remove();
+    content.find('*').each((_, el) => {
+      for (const attr of Object.keys(el.attribs)) {
+        if (/^on/i.test(attr) || isUnsafeUrl(el.attribs[attr])) {
+          $(el).removeAttr(attr);
+        }
+      }
+    });
     if (clean(content.text()).length < 20) {
       throw createPluginError(PluginError.EmptyContent, { url });
     }
@@ -343,7 +385,10 @@ class WeebsReadPlugin implements Plugin.PluginBase {
           .replace(/&nbsp;/g, ' ')
           .trim(),
       )
-      .filter(line => clean(parseHTML(line).root().text()))
+      .filter(line => {
+        const l = parseHTML(line).root();
+        return clean(l.text()) || l.find('img[src]').length;
+      })
       .map(line => '<p>' + line + '</p>')
       .join('\n');
   }
