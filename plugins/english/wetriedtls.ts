@@ -206,6 +206,7 @@ function decodeAttrEntities(s: string): string {
  * java<TAB>script:-style smuggling are all caught.
  */
 function isScriptUrl(url: string): boolean {
+  // eslint-disable-next-line no-control-regex
   const norm = decodeAttrEntities(url).replace(/[\s\u0000-\u001f\u007f]+/g, '');
   return /^(javascript|vbscript):/i.test(norm);
 }
