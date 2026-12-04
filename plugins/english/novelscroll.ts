@@ -38,6 +38,22 @@ const HEADERS = {
     ' (+https://github.com/LNReader/lnreader-plugins)',
   'Accept': 'text/html',
 };
+/**
+ * True for attribute values that would run script when the reader follows
+ * or loads them. Browsers ignore control characters and spaces inside a URL
+ * scheme (`java&#10;script:`), so those are dropped first; the parser has
+ * already decoded entities.
+ */
+function isUnsafeUrl(value: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  const url = value.replace(/[\u0000- \u007f]/g, '').toLowerCase();
+  return (
+    url.startsWith('javascript:') ||
+    url.startsWith('vbscript:') ||
+    (url.startsWith('data:') && !url.startsWith('data:image/'))
+  );
+}
+
 const NOVEL_PATH = /^(?:manga\/)?[^/?#]+$/;
 
 const clean = (s: unknown): string =>
@@ -261,6 +277,13 @@ class NovelScrollPlugin implements Plugin.PluginBase {
     blocks.find('img').each((_, img) => {
       const src = $(img).attr('src');
       $(img).attr('src', cdn(src) || src || '');
+    });
+    blocks.add(blocks.find('*')).each((_, el) => {
+      for (const attr of Object.keys(el.attribs)) {
+        if (/^on/i.test(attr) || isUnsafeUrl(el.attribs[attr])) {
+          $(el).removeAttr(attr);
+        }
+      }
     });
     if (clean(blocks.text()).length < 20) {
       throw createPluginError(PluginError.EmptyContent, { url });
