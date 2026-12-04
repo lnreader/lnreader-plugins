@@ -128,10 +128,12 @@ class DobyTranslationsPlugin implements Plugin.PluginBase {
       filters,
     }: Plugin.PopularNovelsOptions<typeof this.filters>,
   ): Promise<Plugin.NovelItem[]> {
+    // "Default" is the empty value: no order parameter, the site's default.
     const order = showLatestNovels
       ? 'latest'
-      : filters?.order?.value || 'popular';
-    let query = 'series/?page=' + pageNo + '&order=' + order;
+      : filters?.order?.value ?? 'popular';
+    let query = 'series/?page=' + pageNo;
+    if (order) query += '&order=' + order;
     for (const key of ['genre[]', 'type[]'] as const) {
       for (const v of filters?.[key]?.value || []) {
         query += '&' + key + '=' + encodeURIComponent(v);
