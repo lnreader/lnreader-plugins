@@ -273,7 +273,13 @@ class NovelScrollPlugin implements Plugin.PluginBase {
     const blocks = body.children(
       'p, h1, h2, h3, h4, h5, h6, blockquote, hr, ul, ol, figure, table, pre',
     );
-    blocks.find('script, style, noscript, ins, iframe, button, form').remove();
+    // Embedded documents and page-level tags can run script or reroute links.
+    blocks
+      .find(
+        'script, style, noscript, ins, iframe, frame, frameset, object, embed, ' +
+          'applet, svg, math, template, base, meta, link, button, form',
+      )
+      .remove();
     blocks.find('img').each((_, img) => {
       const src = $(img).attr('src');
       $(img).attr('src', cdn(src) || src || '');
