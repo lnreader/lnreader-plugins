@@ -122,7 +122,7 @@ function chapterText(stream: string): string {
     const text = textRow(stream, ref[1]);
     if (text) return text;
   }
-  const m = stream.match(/"content":"((?:[^"\\]|\\.){200,}?)","contentLength"/);
+  const m = stream.match(/"content":"((?:[^"\\]|\\.)*)","contentLength"/);
   if (m) {
     try {
       return JSON.parse('"' + m[1] + '"') as string;
