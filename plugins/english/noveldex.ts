@@ -3,6 +3,7 @@ import { Plugin } from '@/types/plugin';
 import { Filters, FilterTypes } from '@libs/filterInputs';
 import { load as loadCheerio } from 'cheerio';
 import { NovelStatus } from '@libs/novelStatus';
+import { storage } from '@libs/storage';
 
 // NovelDex is a Next.js application using app router, rsc ( react server components ), and flight protocol
 
@@ -109,7 +110,16 @@ class Noveldex implements Plugin.PluginBase {
   name = 'NovelDex';
   icon = 'src/en/noveldex/icon.png';
   site = 'https://noveldex.io';
-  version = '1.0.2';
+  version = '1.1.0';
+
+  pluginSettings = {
+    hideLocked: {
+      value: false,
+      label: 'Hide locked chapters',
+      type: 'Switch',
+    },
+  };
+
   // Filter do take a lot of space
   filters = {
     sort: {
@@ -537,16 +547,19 @@ class Noveldex implements Plugin.PluginBase {
     chapters: NoveldexChapter[],
     base: string,
   ): Plugin.ChapterItem[] {
-    return chapters.map(chapter => {
-      const accessible = chapter.hasAccess !== false;
-      const title = chapter.title || 'Untitled';
-      return {
-        name: accessible ? title : `🔒 ${title}`,
-        path: `${base}/chapter/${chapter.number}`,
-        releaseTime: chapter.publishedAt,
-        chapterNumber: chapter.number,
-      };
-    });
+    const hideLocked = storage.get('hideLocked');
+    return chapters
+      .filter(chapter => !(hideLocked && chapter.hasAccess === false))
+      .map(chapter => {
+        const accessible = chapter.hasAccess !== false;
+        const title = chapter.title || 'Untitled';
+        return {
+          name: accessible ? title : `🔒 ${title}`,
+          path: `${base}/chapter/${chapter.number}`,
+          releaseTime: chapter.publishedAt,
+          chapterNumber: chapter.number,
+        };
+      });
   }
 
   // Convert NovelDex's raw status strings into the framework's NovelStatus enum.
@@ -691,13 +704,16 @@ class Noveldex implements Plugin.PluginBase {
     });
 
     const clrNovelPath = novelPath.split('?')[0];
+    const hideLocked = storage.get('hideLocked');
 
-    return chapters.map(chapter => ({
-      name: chapter.title || 'Untitled',
-      path: `${clrNovelPath}/chapter/${chapter.number}`,
-      releaseTime: chapter.publishedAt,
-      chapterNumber: chapter.number,
-    }));
+    return chapters
+      .filter(chapter => !(hideLocked && chapter.hasAccess === false))
+      .map(chapter => ({
+        name: chapter.title || 'Untitled',
+        path: `${clrNovelPath}/chapter/${chapter.number}`,
+        releaseTime: chapter.publishedAt,
+        chapterNumber: chapter.number,
+      }));
   }
 
   private async parseNovelFromHtml(
