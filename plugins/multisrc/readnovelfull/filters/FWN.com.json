@@ -6,14 +6,50 @@
       "value": "sort/most-popular",
       "options": [
         {
-          "label": "All",
+          "label": "All (Latest Release)",
           "value": "sort/latest-release"
+        },
+        {
+          "label": "Latest Novels",
+          "value": "sort/latest-novel"
+        },
+        {
+          "label": "Completed Novels",
+          "value": "sort/completed-novel"
+        },
+        {
+          "label": "Most Popular (All Visit)",
+          "value": "sort/most-popular"
+        },
+        {
+          "label": "Most Popular (Day Visit)",
+          "value": "sort/most-popular/dayvisit"
+        },
+        {
+          "label": "Most Popular (Week Visit)",
+          "value": "sort/most-popular/weekvisit"
+        },
+        {
+          "label": "Most Popular (Month Visit)",
+          "value": "sort/most-popular/monthvisit"
+        },
+        {
+          "label": "Most Popular (Recommended)",
+          "value": "sort/most-popular/recommended"
+        },
+        {
+          "label": "Most Popular (Collected)",
+          "value": "sort/most-popular/collected"
+        },
+        {
+          "label": "Most Popular (Completed)",
+          "value": "sort/most-popular/completed"
         },
         {
           "label": "Chinese Novel",
           "value": "sort/latest-release/chinese-novel"
         },
-        { 
+        {
           "label": "Korean Novel",
           "value": "sort/latest-release/korean-novel"
         },
@@ -24,10 +60,6 @@
         {
           "label": "English Novel",
           "value": "sort/latest-release/english-novel"
-        },
-        {
-          "label": "Most Popular",
-          "value": "sort/most-popular"
         }
       ]
     },
