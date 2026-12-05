@@ -2,6 +2,11 @@ import { CheerioAPI, load as parseHTML } from 'cheerio';
 import { fetchApi } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { FilterOption, Filters, FilterTypes } from '@libs/filterInputs';
+import {
+  PluginError,
+  createPluginError,
+  isChallengeHtml,
+} from '@libs/pluginError';
 
 const tagAutocompletePaths: Record<string, string> = {
   fandoms: 'fandom',
@@ -21,28 +26,120 @@ function setTagNames(
   }
 }
 
-function checkResponse(res: Response, body: string, context: string) {
-  if (!res.ok) {
-    if (res.status >= 500 || res.status === 429 || res.status === 403) {
-      throw Object.assign(
-        new Error(`AO3 request timed out / blocked: HTTP ${res.status}`),
-        { status: res.status, response: res },
-      );
-    }
-    throw new Error(`Failed to ${context}: HTTP ${res.status}`);
+// AO3 shows its adult-content interstitial unless this cookie is sent.
+// `?view_adult=true` covers one URL; the cookie covers every request.
+const REQUEST_HEADERS = { Cookie: 'view_adult=true' };
+
+/**
+ * AO3 renders most failures with HTTP 200, so the body decides what a response
+ * actually is. A restricted work, for instance, is a 200 login page with no
+ * `#chapters`; parsing it silently produces an empty novel instead of an error.
+ */
+type Ao3Page =
+  | { kind: 'ok'; html: string }
+  | { kind: 'adult-gate'; html: string }
+  | { kind: 'login-required'; html: string }
+  | { kind: 'challenge'; html: string }
+  | { kind: 'rate-limited'; html: string }
+  | { kind: 'http-error'; status: number; html: string }
+  | { kind: 'not-found'; html: string };
+
+type PageContext = 'work' | 'chapter' | 'listing';
+
+function classifyPage(res: Response, html: string): Ao3Page {
+  const url = res.url || '';
+
+  if (res.status === 404) {
+    return { kind: 'not-found', html };
   }
-  if (body.includes('Retry later')) {
-    throw Object.assign(
-      new Error('AO3 rate limit: request timed out by server (Retry later)'),
-      { status: 429, response: res },
-    );
+  if (res.status === 429 || /Retry later/i.test(html)) {
+    return { kind: 'rate-limited', html };
+  }
+  if (
+    res.status === 403 ||
+    res.status === 503 ||
+    isChallengeHtml(html, url, url)
+  ) {
+    return { kind: 'challenge', html };
+  }
+
+  // Requires both signals: a normal page always has `#chapters`, so a stray
+  // `restricted=true` link (related works, return_to) cannot reject a work
+  // that actually loaded.
+  const hasChapters = html.includes('id="chapters"');
+  if (
+    !hasChapters &&
+    (/restricted=true/i.test(html) || /\/users\/login/i.test(url))
+  ) {
+    return { kind: 'login-required', html };
+  }
+  if (!hasChapters && html.includes('could have adult content')) {
+    return { kind: 'adult-gate', html };
+  }
+
+  // Everything above is a page AO3 meant us to read. Anything else that is not
+  // a success is a failure: a 502 with an unremarkable body has no markers, so
+  // without this it would parse as `ok` and read as an empty chapter.
+  if (res.status < 200 || res.status >= 300) {
+    return { kind: 'http-error', status: res.status, html };
+  }
+
+  return { kind: 'ok', html };
+}
+
+async function fetchPage(url: string): Promise<Ao3Page> {
+  const res = await fetchApi(url, { headers: REQUEST_HEADERS });
+  return classifyPage(res, await res.text());
+}
+
+// Turns a page state into the code the app and `check:plugin` expect. The
+// message is what the reader shows; the novel screen uses its own string.
+function pageError(
+  page: Exclude<Ao3Page, { kind: 'ok' }>,
+  context: PageContext,
+): Error {
+  switch (page.kind) {
+    case 'not-found':
+      return createPluginError(
+        context === 'listing'
+          ? PluginError.InvalidResponse
+          : context === 'chapter'
+            ? PluginError.ChapterNotFound
+            : PluginError.NovelNotFound,
+        { status: 404 },
+      );
+    case 'login-required':
+      return createPluginError(PluginError.AuthRequired, {
+        status: 401,
+        message:
+          'This work is restricted to registered AO3 users. Open it in the WebView, log in to AO3, then try again.',
+      });
+    case 'adult-gate':
+      return createPluginError(PluginError.InvalidResponse, {
+        status: 200,
+        message:
+          'AO3 asked for adult-content confirmation. Open this work once in the WebView, then try again.',
+      });
+    case 'challenge':
+      return createPluginError(PluginError.Captcha, {
+        status: 403,
+        message:
+          'AO3 is showing a bot check. Open the work in the WebView, then try again.',
+      });
+    case 'rate-limited':
+      return createPluginError(PluginError.RateLimited, { status: 429 });
+    case 'http-error':
+      return createPluginError(PluginError.InvalidResponse, {
+        status: page.status,
+        message: `AO3 answered HTTP ${page.status}.`,
+      });
   }
 }
 
 class ArchiveOfOurOwn implements Plugin.PluginBase {
   id = 'archiveofourown';
   name = 'Archive Of Our Own';
-  version = '1.1.0';
+  version = '1.2.0';
   icon = 'src/en/ao3/icon.png';
   site = 'https://archiveofourown.org/';
 
@@ -81,6 +178,10 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
       filters,
     }: Plugin.PopularNovelsOptions<typeof this.filters>,
   ): Promise<Plugin.NovelItem[]> {
+    // `filters` is optional in the plugin API, so a caller that omits it still
+    // gets a working search instead of crashing on `filters.language`.
+    if (!filters) filters = this.filters;
+
     const params = new URLSearchParams({
       commit: 'Search',
       page: page.toString(),
@@ -94,7 +195,10 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
     }
     params.set('work_search[sort_direction]', filters.sortdir.value);
 
-    // we could send in the entire thing without checking for blanks
+    // `rating_ids` is a single-value select on AO3, not a `[]` checkbox group.
+    if (filters.ratings.value !== '') {
+      params.set('work_search[rating_ids]', filters.ratings.value);
+    }
     if (filters.completion.value !== '') {
       params.set('work_search[complete]', filters.completion.value);
     }
@@ -147,13 +251,11 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
     }
 
     const link = `${this.site}works/search?${params.toString()}`;
-    const res = await fetchApi(link, {
-      headers: { Cookie: 'view_adult=true' },
-    });
-    const body = await res.text();
-    checkResponse(res, body, 'fetch popular novels');
-    const loadedCheerio = parseHTML(body);
-    return this.parseNovels(loadedCheerio);
+    const result = await fetchPage(link);
+    if (result.kind !== 'ok') {
+      throw pageError(result, 'listing');
+    }
+    return this.parseNovels(parseHTML(result.html));
   }
 
   async parseNovel(novelUrl: string): Promise<Plugin.SourceNovel> {
@@ -164,18 +266,18 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
       this.site,
     );
     navHttpUrl.searchParams.set('view_adult', 'true');
-    const headers = { Cookie: 'view_adult=true' };
-
-    const [result, chapters] = await Promise.all([
-      fetchApi(novelHttpUrl.toString(), { headers }),
-      fetchApi(navHttpUrl.toString(), { headers }),
+    const [page, chapterPage] = await Promise.all([
+      fetchPage(novelHttpUrl.toString()),
+      fetchPage(navHttpUrl.toString()),
     ]);
-    const body = await result.text();
-    const chapterlisttext = await chapters.text();
-    checkResponse(result, body, 'fetch novel details');
-    checkResponse(chapters, chapterlisttext, 'fetch novel chapters');
-    const chapterlistload = parseHTML(chapterlisttext);
-    const loadedCheerio = parseHTML(body);
+    if (page.kind !== 'ok') {
+      throw pageError(page, 'work');
+    }
+    if (chapterPage.kind !== 'ok') {
+      throw pageError(chapterPage, 'work');
+    }
+    const chapterlistload = parseHTML(chapterPage.html);
+    const loadedCheerio = parseHTML(page.html);
 
     const novel: Plugin.SourceNovel = {
       path: novelUrl,
@@ -186,36 +288,89 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
       chapters: [],
     };
 
-    novel.author = loadedCheerio('a[rel="author"]')
-      .map((i, el) => loadedCheerio(el).text().trim())
+    const byline = loadedCheerio('.byline');
+    const authors = byline
+      .find('a[rel="author"]')
+      .map((_, el) => loadedCheerio(el).text().trim())
       .get()
-      .join(', ');
+      .filter(Boolean);
+    // Unscoped `a[rel="author"]` also matches the translations/related-works
+    // list in the notes (up to 58 names), so the byline is the only safe scope.
+    // Anonymous works have no author link at all; their byline text is
+    // "Anonymous", which is the only thing left to read.
+    novel.author =
+      authors.join(', ') || byline.first().text().trim() || undefined;
     novel.genres = Array.from(loadedCheerio('dd.freeform.tags li a.tag'))
       .map(el => loadedCheerio(el).text().trim())
       .join(',');
-    const summary = loadedCheerio('blockquote.userstuff').text().trim();
+    // The blockquote is HTML: `.text()` flattens its <p> paragraphs and <br>
+    // breaks, which runs separate sentences together. Turn both into newlines
+    // but read the whole block, so lists, headings and loose text inside a
+    // summary are kept too instead of being dropped with the paragraphs.
+    const summaryBlock = loadedCheerio('.summary blockquote.userstuff');
+    summaryBlock.find('br').replaceWith('\n');
+    summaryBlock.find('p').each((_, el) => {
+      loadedCheerio(el).append('\n\n');
+    });
+    const summary = summaryBlock
+      .text()
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    // AO3's tag lists are labels, not sentences: one category per line, a blank
+    // line between categories, and " · " between the items themselves. Commas
+    // are part of the values ("past X/Y", "526,969"), so a comma-joined list
+    // reads as one run-on line.
     const fandom = Array.from(loadedCheerio('dd.fandom.tags li a.tag'))
       .map(el => loadedCheerio(el).text().trim())
-      .join(',');
+      .join(' · ');
     const rating = Array.from(loadedCheerio('dd.rating.tags li a.tag'))
       .map(el => loadedCheerio(el).text().trim())
-      .join(',');
+      .join(' · ');
     const warning = Array.from(loadedCheerio('dd.warning.tags li a.tag'))
       .map(el => loadedCheerio(el).text().trim())
-      .join(',');
+      .join(' · ');
     const series = Array.from(loadedCheerio('dd.series li a.tag'))
       .map(el => loadedCheerio(el).text().trim())
-      .join(',');
+      .join(' · ');
     const relation = Array.from(loadedCheerio('dd.relationship.tags li a.tag'))
       .map(el => loadedCheerio(el).text().trim())
-      .join(',');
+      .join(' · ');
     const character = Array.from(loadedCheerio('dd.character.tags li a.tag'))
       .map(el => loadedCheerio(el).text().trim())
-      .join(',');
-    const stats = Array.from(loadedCheerio('dd.stats li a.tag'))
-      .map(el => loadedCheerio(el).text().trim())
-      .join(',');
-    novel.summary = `Fandom:\n${fandom}\n\nRating:\n${rating}\n\nWarning:\n${warning}\n\nSummary:\n${summary}\n\nSeries:\n${series}\n\nRelationships:\n${relation}\n\nCharacters:\n${character}\n\nStats:\n${stats}`;
+      .join(' · ');
+    // Stats are `dt`/`dd` pairs in `dl.stats`; the old `dd.stats li a.tag`
+    // selector no longer exists anywhere on a work page.
+    const stats = loadedCheerio('dl.stats dt')
+      .map((_, dt) => {
+        const label = loadedCheerio(dt).text().trim().replace(/:$/, '');
+        const value = loadedCheerio(dt).next('dd').text().trim();
+        return value ? `${label} ${value}` : '';
+      })
+      .get()
+      .filter(Boolean)
+      .join(' · ');
+    // The description goes first: the novel screen shows only the first three
+    // lines until it is expanded, and the tags used to fill all of them.
+    // A dotted rule keeps the author's text and AO3's metadata from reading as
+    // one paragraph.
+    const details = [
+      ['Fandom', fandom],
+      ['Rating', rating],
+      ['Warnings', warning],
+      ['Series', series],
+      ['Relationships', relation],
+      ['Characters', character],
+      ['Stats', stats],
+    ]
+      .filter(([, value]) => value)
+      .map(([label, value]) => `${label}: ${value}`)
+      .join('\n\n');
+    novel.summary = summary
+      ? details
+        ? `${summary}\n\n· · ·\n\n${details}`
+        : summary
+      : details;
 
     const chapterItems: Plugin.ChapterItem[] = [];
     chapterlistload('ol.index li').each((i, el) => {
@@ -237,6 +392,18 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
     });
 
     if (chapterItems.length === 0) {
+      // Anything without a work title is not a work page. AO3 serves the adult
+      // interstitial, a login notice and a rate-limit notice with HTTP 200, and
+      // the app stores whatever a parser returns: a novel saved with no
+      // chapters can never be opened again, because the stored row stops the
+      // novel screen from fetching. A real one-shot keeps its work title, so it
+      // still gets the single-chapter fallback below.
+      if (!loadedCheerio('h2.title').length) {
+        throw createPluginError(PluginError.InvalidResponse, {
+          status: 200,
+          message: 'AO3 returned a page with no work title or chapter list',
+        });
+      }
       const releaseTimeText = loadedCheerio('.wrapper dd.published')
         .text()
         .trim();
@@ -253,16 +420,28 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
     return novel;
   }
 
+  /**
+   * AO3 has no paged chapter list, so any page is the whole list. The app asks
+   * for a page when a novel it already knows about has no chapters stored (for
+   * example a row written by an older plugin version from an interstitial or a
+   * rate-limit page); answering with the real chapters repairs that novel on
+   * the next open instead of failing with "Could not fetch chapters".
+   */
+  async parsePage(novelPath: string, page: string): Promise<Plugin.SourcePage> {
+    void page;
+    const novel = await this.parseNovel(novelPath);
+    return { chapters: novel.chapters || [] };
+  }
+
   async parseChapter(chapterUrl: string): Promise<string> {
     const chapterHttpUrl = new URL(chapterUrl, this.site);
     chapterHttpUrl.searchParams.set('view_adult', 'true');
-    const result = await fetchApi(chapterHttpUrl.toString(), {
-      headers: { Cookie: 'view_adult=true' },
-    });
-    const body = await result.text();
-    checkResponse(result, body, 'fetch chapter');
+    const page = await fetchPage(chapterHttpUrl.toString());
+    if (page.kind !== 'ok') {
+      throw pageError(page, 'chapter');
+    }
 
-    const loadedCheerio = parseHTML(body);
+    const loadedCheerio = parseHTML(page.html);
 
     loadedCheerio('h3.title').each((i, el) => {
       const $h3 = loadedCheerio(el);
@@ -298,14 +477,11 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
     });
     const searchUrl = `${this.site}works/search?${params.toString()}`;
 
-    const result = await fetchApi(searchUrl, {
-      headers: { Cookie: 'view_adult=true' },
-    });
-    const body = await result.text();
-    checkResponse(result, body, 'search novels');
-
-    const loadedCheerio = parseHTML(body);
-    return this.parseNovels(loadedCheerio);
+    const result = await fetchPage(searchUrl);
+    if (result.kind !== 'ok') {
+      throw pageError(result, 'listing');
+    }
+    return this.parseNovels(parseHTML(result.html));
   }
 
   async getFilterSuggestions(
@@ -320,11 +496,11 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
 
     const params = new URLSearchParams({ term });
     const url = `${this.site}autocomplete/${path}?${params.toString()}`;
-    const res = await fetchApi(url, {
-      headers: { Cookie: 'view_adult=true' },
-    });
-    const body = await res.text();
-    checkResponse(res, body, 'fetch filter suggestions');
+    const page = await fetchPage(url);
+    if (page.kind !== 'ok') {
+      throw pageError(page, 'listing');
+    }
+    const body = page.html;
 
     let parsed: unknown;
     try {
@@ -385,6 +561,9 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
       value: '',
       label: 'Ratings',
       options: [
+        // A picker can only clear a choice through an option, and AO3's select
+        // starts at "Any": without this entry a chosen rating is permanent.
+        { label: 'Any rating', value: '' },
         { label: 'Not Rated', value: '9' },
         { label: 'General Audiences', value: '10' },
         { label: 'Teen And Up Audiences', value: '11' },
@@ -396,57 +575,69 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
     language: {
       value: 'en',
       label: 'Language',
+      // Mirrors `select[name="work_search[language_id]"]` on /works/search.
       options: [
         { label: 'None', value: '' },
         { label: 'af Soomaali', value: 'so' },
         { label: 'Afrikaans', value: 'afr' },
-        { label: 'Aynu itak | アイヌ イタㇰ', value: 'ain' },
+        { label: '𒀝𒅗𒁺𒌑', value: 'akk' },
         { label: 'العربية', value: 'ar' },
-        { label: 'አማርኛ', value: 'amh' },
+        { label: 'American Sign Language', value: 'ase' },
         { label: '𓂋𓏺𓈖 𓆎𓅓𓏏𓊖', value: 'egy' },
+        { label: 'Ἑλληνικὴ φωνή', value: 'grc' },
+        { label: 'Anishinaabemowin', value: 'oji' },
         { label: 'ܐܪܡܝܐ | ארמיא', value: 'arc' },
         { label: 'հայերեն', value: 'hy' },
-        { label: 'American Sign Language', value: 'ase' },
         { label: 'asturianu', value: 'ast' },
+        { label: 'Aynu itak | アイヌ イタㇰ', value: 'ain' },
+        { label: 'Azərbaycan dili | آذربایجان دیلی', value: 'azj' },
         { label: 'Bahasa Indonesia', value: 'id' },
         { label: 'Bahasa Malaysia', value: 'ms' },
         { label: 'Български', value: 'bg' },
         { label: 'বাংলা', value: 'bn' },
         { label: 'Basa Jawa', value: 'jv' },
+        { label: 'ᮘᮞ ᮞᮥᮔ᮪ᮓ | Basa Sunda', value: 'sun' },
         { label: 'Башҡорт теле', value: 'ba' },
         { label: 'беларуская', value: 'be' },
+        { label: 'Boarisch', value: 'bar' },
         { label: 'Bosanski', value: 'bos' },
         { label: 'Brezhoneg', value: 'br' },
+        { label: 'British Sign Language', value: 'bfi' },
+        { label: 'Буряад хэлэн | ᠪᠤᠷᠢᠶᠠᠳ ᠮᠣᠩᠭᠣᠯ ᠬᠡᠯᠡ', value: 'bua' },
         { label: 'Català', value: 'ca' },
         { label: 'Cebuano', value: 'ceb' },
         { label: 'Čeština', value: 'cs' },
         { label: 'Chinuk Wawa', value: 'chn' },
-        { label: 'къырымтатар тили | qırımtatar tili', value: 'crh' },
+        { label: 'Чӑваш чӗлхи', value: 'chv' },
+        { label: 'Creolese', value: 'gyn' },
         { label: 'Cymraeg', value: 'cy' },
         { label: 'Dansk', value: 'da' },
         { label: 'Deutsch', value: 'de' },
+        { label: 'ދިވެހި,', value: 'div' },
         { label: 'eesti keel', value: 'et' },
         { label: 'Ελληνικά', value: 'el' },
         { label: '𒅴𒂠', value: 'sux' },
-        { label: 'English', value: 'en' },
         { label: 'Eald Englisċ', value: 'ang' },
+        { label: 'English', value: 'en' },
         { label: 'Español', value: 'es' },
         { label: 'Esperanto', value: 'eo' },
         { label: 'Euskara', value: 'eu' },
         { label: 'فارسی', value: 'fa' },
         { label: 'Filipino', value: 'fil' },
+        { label: 'Finuʼ Chamorro', value: 'cha' },
+        { label: 'Vlaams Nederlands', value: 'nld' },
         { label: 'Français', value: 'fr' },
         { label: 'Friisk', value: 'frr' },
+        { label: 'Frysk', value: 'fry' },
         { label: 'Furlan', value: 'fur' },
         { label: 'Gaeilge', value: 'ga' },
         { label: 'Gàidhlig', value: 'gd' },
         { label: 'Galego', value: 'gl' },
         { label: '𐌲𐌿𐍄𐌹𐍃𐌺𐌰', value: 'got' },
-        { label: 'Creolese', value: 'gyn' },
-        { label: '中文-客家话', value: 'hak' },
         { label: '한국어', value: 'ko' },
         { label: 'Hausa | هَرْشَن هَوْسَ', value: 'hau' },
         { label: 'हिन्दी', value: 'hi' },
+        { label: 'Hmoob dawb', value: 'mww' },
         { label: 'Hrvatski', value: 'hr' },
         { label: 'ʻŌlelo Hawaiʻi', value: 'haw' },
         { label: 'Interlingua', value: 'ia' },
@@ -455,6 +646,8 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
         { label: 'Italiano', value: 'it' },
         { label: 'עברית', value: 'he' },
         { label: 'Kalaallisut', value: 'kal' },
+        { label: 'Хальмг Өөрдин келн', value: 'xal' },
+        { label: 'Kanienʼkéha', value: 'moh' },
         { label: 'ಕನ್ನಡ', value: 'kan' },
         { label: 'ქართული', value: 'kat' },
         { label: 'Kernewek', value: 'cor' },
@@ -464,6 +657,7 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
         { label: 'kreyòl ayisyen', value: 'ht' },
         { label: 'Kurdî | کوردی', value: 'ku' },
         { label: 'Кыргызча', value: 'kir' },
+        { label: 'Ladino / לאדינו', value: 'lad' },
         { label: 'Langue des signes québécoise', value: 'fcs' },
         { label: 'Latviešu valoda', value: 'lv' },
         { label: 'Lëtzebuergesch', value: 'lb' },
@@ -476,65 +670,82 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
         { label: 'ᠮᠠᠨᠵᡠ ᡤᡳᠰᡠᠨ', value: 'mnc' },
         { label: "Mando'a", value: 'qmd' },
         { label: 'मराठी', value: 'mr' },
+        { label: "Mi'kmaq", value: 'mic' },
+        { label: 'Middel Englisch', value: 'enm' },
         { label: 'Mikisúkî', value: 'mik' },
+        { label: 'Moob leeg', value: 'hnj' },
         { label: 'ᠮᠣᠩᠭᠣᠯ ᠪᠢᠴᠢᠭ᠌ | Монгол Кирилл үсэг', value: 'mon' },
         { label: 'မြန်မာဘာသာ', value: 'my' },
-        { label: 'Эрзянь кель', value: 'myv' },
+        { label: 'Lìʼfya leNaʼvi', value: 'qnv' },
         { label: 'Nāhuatl', value: 'nah' },
-        { label: '中文-闽南话 臺語', value: 'nan' },
         { label: 'Nawat', value: 'ppl' },
         { label: 'Nederlands', value: 'nl' },
         { label: '日本語', value: 'ja' },
         { label: 'Norsk', value: 'no' },
-        { label: 'Азәрбајҹан дили | آذربایجان دیلی', value: 'azj' },
         { label: 'Нохчийн мотт', value: 'ce' },
-        { label: '‘O’odham Ñiok', value: 'ood' },
+        { label: 'O’odham Ñiok', value: 'ood' },
         { label: 'لسان عثمانى', value: 'ota' },
         { label: 'پښتو', value: 'ps' },
+        { label: 'Pennsilfaanisch Deitsch', value: 'pdc' },
         { label: 'Plattdüütsch', value: 'nds' },
         { label: 'Polski', value: 'pl' },
         { label: 'Português brasileiro', value: 'ptBR' },
         { label: 'Português europeu', value: 'ptPT' },
+        { label: 'Pulaar', value: 'fuc' },
         { label: 'ਪੰਜਾਬੀ', value: 'pa' },
         { label: 'qazaqşa | қазақша', value: 'kaz' },
-        { label: 'Uncategorized Constructed Languages', value: 'qlq' },
         { label: 'Quenya', value: 'qya' },
         { label: 'Română', value: 'ro' },
+        { label: 'RRomani Ćhib', value: 'rom' },
         { label: 'Русский', value: 'ru' },
+        { label: 'Sámi', value: 'smi' },
+        { label: 'саха тыла', value: 'sah' },
         { label: 'Scots', value: 'sco' },
         { label: 'Shqip', value: 'sq' },
         { label: 'Sindarin', value: 'sjn' },
         { label: 'සිංහල', value: 'si' },
         { label: 'Slovenčina', value: 'sk' },
         { label: 'Slovenščina', value: 'slv' },
+        { label: 'Slověnьskъ Językъ', value: 'sla' },
         { label: 'Sprēkō Þiudiskō', value: 'gem' },
         { label: 'Српски', value: 'sr' },
         { label: 'suomi', value: 'fi' },
         { label: 'Svenska', value: 'sv' },
         { label: 'தமிழ்', value: 'ta' },
-        { label: 'татар теле', value: 'tat' },
         { label: 'te reo Māori', value: 'mri' },
         { label: 'తెలుగు', value: 'tel' },
+        { label: 'ትግርኛ', value: 'tir' },
         { label: 'ไทย', value: 'th' },
         { label: 'Thermian', value: 'tqx' },
         { label: 'བོད་སྐད་', value: 'bod' },
         { label: 'Tiếng Việt', value: 'vi' },
         { label: 'ϯⲙⲉⲧⲣⲉⲙⲛ̀ⲭⲏⲙⲓ', value: 'cop' },
         { label: 'tlhIngan-Hol', value: 'tlh' },
+        { label: 'Tok Pisin', value: 'tpi' },
         { label: 'toki pona', value: 'tok' },
         { label: 'Trinidadian Creole', value: 'trf' },
         { label: 'τσακώνικα', value: 'tsd' },
         { label: 'ᏣᎳᎩ ᎦᏬᏂᎯᏍᏗ', value: 'chr' },
         { label: 'Türkçe', value: 'tr' },
         { label: 'Українська', value: 'uk' },
+        { label: 'Unangam Tunuu', value: 'ale' },
+        { label: 'Uncategorized Constructed Languages', value: 'qlq' },
         { label: 'اُردُو', value: 'urd' },
         { label: 'ئۇيغۇر تىلى', value: 'uig' },
+        { label: "O'zbekcha", value: 'uzb' },
         { label: 'Volapük', value: 'vol' },
-        { label: '中文-吴语', value: 'wuu' },
+        { label: 'Walon', value: 'wln' },
         { label: 'יידיש', value: 'yi' },
         { label: 'maayaʼ tʼàan', value: 'yua' },
+        { label: 'къырымтатар тили | qırımtatar tili', value: 'crh' },
+        { label: 'татар теле', value: 'tat' },
+        { label: 'Эрзянь кель', value: 'myv' },
+        { label: 'አማርኛ', value: 'amh' },
+        { label: '中文-吴语', value: 'wuu' },
+        { label: '中文-客家话', value: 'hak' },
         { label: '中文-广东话 粵語', value: 'yue' },
         { label: '中文-普通话 國語', value: 'zh' },
+        { label: '中文-闽南话 臺語', value: 'nan' },
       ],
       type: FilterTypes.Picker,
     },
@@ -542,7 +753,7 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
       value: '',
       label: 'Completion Status',
       options: [
-        { label: 'All works', value: 'checked' },
+        { label: 'All works', value: '' },
         { label: 'Complete works only', value: 'T' },
         { label: 'Works in progress only', value: 'F' },
       ],
@@ -552,9 +763,9 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
       value: '',
       label: 'Crossover Status',
       options: [
-        { label: 'Include crossovers', value: 'checked' },
-        { label: 'Exclude crossovers', value: 'T' },
-        { label: 'Only crossovers', value: 'F' },
+        { label: 'Include crossovers', value: '' },
+        { label: 'Exclude crossovers', value: 'F' },
+        { label: 'Only crossovers', value: 'T' },
       ],
       type: FilterTypes.Picker,
     },
