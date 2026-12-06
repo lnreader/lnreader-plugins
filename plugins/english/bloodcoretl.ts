@@ -2,7 +2,6 @@ import { fetchApi } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { Filters } from '@libs/filterInputs';
 import { load as loadCheerio } from 'cheerio';
-import { defaultCover } from '@libs/defaultCover';
 
 type Page = ReturnType<typeof loadCheerio>;
 
@@ -16,7 +15,7 @@ const CHAPTER_PATH = /^\/chapter\/[^/?#]+$/;
  * - The home page is the novel page. It server-renders the title, author,
  *   synopsis and the full chapter list, split into "Book 1", "Book 2", ...
  *   sections, each chapter linking to `/chapter/<slug>`.
- * - A chapter page server-renders the translated text in a `div.hyphens-auto`
+ * - A chapter page server-renders the translated text in a `div.reader-prose`
  *   below the chapter heading, followed by an optional "Show Notes" button.
  * - There is no browse listing beyond that novel and no site search, so the
  *   catalogue is the home page and search filters it by name.
@@ -26,7 +25,7 @@ class BloodcoreTLPlugin implements Plugin.PluginBase {
   name = 'BloodcoreTL';
   icon = 'src/en/bloodcoretl/icon.png';
   site = 'https://bloodcoretl.com';
-  version = '1.0.0';
+  version = '1.0.2';
 
   filters: Filters | undefined = undefined;
 
@@ -67,7 +66,7 @@ class BloodcoreTLPlugin implements Plugin.PluginBase {
   async parseChapter(chapterPath: string): Promise<string> {
     const path = this.toPath(chapterPath);
     const $ = await this.loadPage(path);
-    const content = $('div.hyphens-auto').first();
+    const content = $('div.reader-prose').first();
     if (content.length === 0 || content.text().trim() === '') {
       throw new Error(`BloodcoreTL: no chapter text at ${path}`);
     }
@@ -102,13 +101,13 @@ class BloodcoreTLPlugin implements Plugin.PluginBase {
   }
 
   /** The cover is served through `/_next/image?url=<encoded original>`. */
-  private novelCover($: Page): string {
+  private novelCover($: Page): string | undefined {
     const src = $('img[alt="Cover Image"]').first().attr('src') || '';
     const original = src.match(/[?&]url=([^&]+)/);
     if (original) {
       return this.site + decodeURIComponent(original[1]);
     }
-    return src ? this.site + this.toPath(src) : defaultCover;
+    return src ? this.site + this.toPath(src) : undefined;
   }
 
   /** Value of the "Author:" line next to the cover. */

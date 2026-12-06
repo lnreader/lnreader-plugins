@@ -343,5 +343,13 @@
       "lang": "English",
       "reverseChapters": true
     }
+  },
+  {
+    "id": "primodialtranslation",
+    "sourceSite": "https://primodialtranslation.com/",
+    "sourceName": "Primodial Translation",
+    "options": {
+      "reverseChapters": true
+    }
   }
 ]
