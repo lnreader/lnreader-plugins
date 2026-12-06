@@ -9,6 +9,18 @@
     }
   },
   {
+    "id": "peachpuff",
+    "sourceSite": "https://peachpuff.in",
+    "sourceName": "Peach Puff Translations",
+    "options": {
+      "browsePage": "stories",
+      "trimTrailingSlash": true,
+      "selectors": {
+        "novelAuthor": "p.wp-block-paragraph a[href*='author']"
+      }
+    }
+  },
+  {
     "id": "novelib",
     "sourceSite": "https://novelib.com",
     "sourceName": "NovelLib",
@@ -26,14 +38,6 @@
       },
       "versionIncrements": 1,
       "browsePage": "stories"
-    }
-  },
-  {
-    "id": "penguinsquad",
-    "sourceSite": "https://penguin-squad.com",
-    "sourceName": "Penguin Squad",
-    "options": {
-      "browsePage": "novels"
     }
   },
   {
@@ -55,18 +59,6 @@
     }
   },
   {
-    "id": "cherrymistcafe",
-    "sourceSite": "https://cherrymist.cafe/",
-    "sourceName": "Cherry Mist Cafe",
-    "options": {
-      "customJs": {
-        "chapterTransform": "custom/cherrymistcafe/chapterTransform.js"
-      },
-      "versionIncrements": 1,
-      "browsePage": "stories"
-    }
-  },
-  {
     "id": "illusia",
     "sourceSite": "https://illusia.com.br",
     "sourceName": "Illusia",
@@ -84,6 +76,14 @@
         "novelCover": "img.illusia-single-story__cover-img",
         "novelSummary": "div.illusia-single-story__description"
       }
+    }
+  },
+  {
+    "id": "DDL.com",
+    "sourceSite": "https://www.divinedaolibrary.com/",
+    "sourceName": "Divine Dao Library",
+    "options": {
+      "browsePage": "stories"
     }
   }
 ]

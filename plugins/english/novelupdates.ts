@@ -6,10 +6,39 @@ import { Plugin } from '@/types/plugin';
 class NovelUpdates implements Plugin.PluginBase {
   id = 'novelupdates';
   name = 'Novel Updates';
-  version = '0.9.9';
+  version = '0.9.12';
   icon = 'src/en/novelupdates/icon.png';
   customCSS = 'src/en/novelupdates/customCSS.css';
   site = 'https://www.novelupdates.com/';
+
+  private cloudflareError(label: string, status: number) {
+    return Object.assign(
+      new Error(
+        'Cloudflare protection detected ' +
+          label +
+          ' (HTTP ' +
+          status +
+          '). Please try opening the plugin in WebView first to solve the challenge, or sign in to your Novel Updates account there, then retry.',
+      ),
+      { status },
+    );
+  }
+
+  private assertNotBlocked(response: Response, body: string, label: string) {
+    // Blocked clients get HTTP 403/503, or occasionally HTTP 200 with a
+    // Cloudflare interstitial. Detection relies on window._cf_chl_opt, which
+    // only the interstitial defines: plain phrases ("just a moment") occur in
+    // novel titles/descriptions, and the challenge-platform beacon script that
+    // Cloudflare injects into pages served to already-solved sessions must not
+    // be treated as a block, otherwise valid browser-cookie fetches fail.
+    if (
+      response.status === 403 ||
+      response.status === 503 ||
+      /_cf_chl_opt/.test(body)
+    ) {
+      throw this.cloudflareError(label, response.status ?? 403);
+    }
+  }
 
   parseNovels(loadedCheerio: CheerioAPI) {
     const novels: Plugin.NovelItem[] = [];
@@ -74,6 +103,7 @@ class NovelUpdates implements Plugin.PluginBase {
 
     const response = await fetchApi(url);
     const body = await response.text();
+    this.assertNotBlocked(response, body, 'on the novel list');
     const loadedCheerio = parseHTML(body);
     return this.parseNovels(loadedCheerio);
   }
@@ -82,6 +112,16 @@ class NovelUpdates implements Plugin.PluginBase {
     const url = this.site + novelPath;
     const response = await fetchApi(url);
     const body = await response.text();
+
+    // Novel Updates answers non-browser clients with a Cloudflare managed
+    // challenge (HTTP 403/503 "Just a moment..."), whose page contains none
+    // of the series markup below. The app's fetch cannot solve the check;
+    // opening the novel in WebView does — signing in to a Novel Updates
+    // account passes it too — and the app's fetch then reuses those cookies
+    // for both this page and the chapter AJAX, so point readers at that
+    // path instead of failing with a parsing error on the challenge page.
+    this.assertNotBlocked(response, body, 'on this novel');
+
     const loadedCheerio = parseHTML(body);
 
     const novel: Plugin.SourceNovel = {
@@ -113,16 +153,48 @@ class NovelUpdates implements Plugin.PluginBase {
       novel.rating = parseFloat(rating);
     }
 
-    const novelId = loadedCheerio('input#mypostid').attr('value')!;
+    // Series pages no longer reliably expose input#mypostid; fall back to
+    // WordPress body class / sid links so chapter AJAX still works.
+    const novelId =
+      loadedCheerio('input#mypostid').attr('value') ||
+      loadedCheerio('body')
+        .attr('class')
+        ?.match(/\bpostid-(\d+)\b/)?.[1] ||
+      loadedCheerio('a[href*="sid="]')
+        .attr('href')
+        ?.match(/[?&]sid=(\d+)/)?.[1];
+    if (!novelId) {
+      throw new Error('Novel id not found on series page.');
+    }
+
     const formData = new FormData();
     formData.append('action', 'nd_getchapters');
     formData.append('mygrr', '0');
     formData.append('mypostid', novelId);
 
-    const chaptersHtml = await fetchApi(`${this.site}wp-admin/admin-ajax.php`, {
-      method: 'POST',
-      body: formData,
-    }).then(data => data.text());
+    const chaptersResponse = await fetchApi(
+      `${this.site}wp-admin/admin-ajax.php`,
+      { method: 'POST', body: formData },
+    );
+    // The chapter AJAX endpoint is blocked separately from the series page:
+    // Cloudflare answers the POST with a 403 challenge (sometimes with HTTP
+    // 200), or WordPress replies "0" when the request never reaches the plugin
+    // hook. Report the same WebView guidance rather than parsing a blocked
+    // body into an empty chapter list.
+    const chaptersHtml = await chaptersResponse.text();
+    this.assertNotBlocked(
+      chaptersResponse,
+      chaptersHtml,
+      'on the chapter list',
+    );
+    if (chaptersHtml.trim() === '0') {
+      throw Object.assign(
+        new Error(
+          'Novel Updates refused the chapter list request. Please try opening the plugin in WebView first to solve the Cloudflare challenge, or sign in to your Novel Updates account there, then retry.',
+        ),
+        { status: chaptersResponse.status },
+      );
+    }
 
     const chaptersCheerio = parseHTML(chaptersHtml);
     const chapters: Plugin.ChapterItem[] = [];
@@ -137,14 +209,21 @@ class NovelUpdates implements Plugin.PluginBase {
         .replace(/\b\w/g, l => l.toUpperCase())
         .trim();
 
-      const chapterPath =
-        'https:' + chaptersCheerio(el).find('a').first().next().attr('href');
+      const chapterHref = chaptersCheerio(el)
+        .find('a')
+        .first()
+        .next()
+        .attr('href');
+      if (!chapterHref) return;
 
-      if (chapterPath)
-        chapters.push({
-          name: chapterName,
-          path: chapterPath.replace(this.site, ''),
-        });
+      const chapterPath = (
+        chapterHref.startsWith('http') ? chapterHref : 'https:' + chapterHref
+      ).replace(this.site, '');
+
+      chapters.push({
+        name: chapterName,
+        path: chapterPath,
+      });
     });
 
     novel.chapters = chapters.reverse();
@@ -374,8 +453,7 @@ class NovelUpdates implements Plugin.PluginBase {
               const content = data[String(mapping[contentKey])] as string;
               const notes = data[String(mapping[notesKey])] as string;
               const footnotes = data[String(mapping[footnotesKey])] as
-                | string
-                | undefined;
+                string | undefined;
               // Combine the parts with appropriate formatting
               chapterText =
                 content +
@@ -835,11 +913,46 @@ class NovelUpdates implements Plugin.PluginBase {
         }
         break;
       }
-      // Last edited in 0.9.0 by Batorian - 19/03/2025
+      // Last edited in 0.9.12 - 25/11/2026
       case 'readingpia': {
-        bloatElements = ['.ezoic-ad', '.ezoic-adpicker-ad', '.ez-video-wrap'];
+        bloatElements = [
+          'script',
+          'style',
+          'noscript',
+          'ins',
+          'iframe',
+          '[style*="display:none"]',
+          '[style*="display: none"]',
+          '.advertisement',
+          '.advertisement_warpper',
+          '.novel-promo-card',
+          '.promo-container',
+          '.comments',
+          '.ezoic-ad',
+          '.ezoic-adpicker-ad',
+          '.ez-video-wrap',
+        ];
         bloatElements.forEach(tag => loadedCheerio(tag).remove());
-        chapterText = loadedCheerio('.chapter-body').html()!;
+
+        const chapterBody = loadedCheerio('.chapter-body').first();
+        if (chapterBody.length && chapterBody.text().trim()) {
+          chapterText = chapterBody.html()!;
+          break;
+        }
+
+        const container = loadedCheerio('main > div')
+          .toArray()
+          .map(el => loadedCheerio(el))
+          .sort((a, b) => b.find('p').length - a.find('p').length)[0];
+        if (!container || !container.find('p').length) {
+          throw new Error('ReadingPia: chapter text not found');
+        }
+        container.find('a').each((_, el) => {
+          if (!loadedCheerio(el).text().replace(/\s+/g, ' ').trim()) {
+            loadedCheerio(el).remove();
+          }
+        });
+        chapterText = container.html() || '';
         break;
       }
       // Last edited in 0.9.0 by Batorian - 19/03/2025
@@ -1319,6 +1432,7 @@ class NovelUpdates implements Plugin.PluginBase {
     const url = `${this.site}series-finder/?sf=1&sh=${searchTerm}&sort=srank&order=asc&pg=${page}`;
     const response = await fetchApi(url);
     const body = await response.text();
+    this.assertNotBlocked(response, body, 'on the novel list');
 
     const loadedCheerio = parseHTML(body);
 

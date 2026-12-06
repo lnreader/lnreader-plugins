@@ -2,8 +2,8 @@ import { fetchApi } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { Filters, FilterTypes } from '@libs/filterInputs';
 import { load as loadCheerio } from 'cheerio';
-import { defaultCover } from '@libs/defaultCover';
 import { NovelStatus } from '@libs/novelStatus';
+import { storage } from '@libs/storage';
 
 // NovelDex is a Next.js application using app router, rsc ( react server components ), and flight protocol
 
@@ -110,7 +110,16 @@ class Noveldex implements Plugin.PluginBase {
   name = 'NovelDex';
   icon = 'src/en/noveldex/icon.png';
   site = 'https://noveldex.io';
-  version = '1.0.0';
+  version = '1.1.0';
+
+  pluginSettings = {
+    hideLocked: {
+      value: false,
+      label: 'Hide locked chapters',
+      type: 'Switch',
+    },
+  };
+
   // Filter do take a lot of space
   filters = {
     sort: {
@@ -427,10 +436,29 @@ class Noveldex implements Plugin.PluginBase {
   // For searching novels | Helpers for main function
   private findClientId(rscText: string, componentName: string): string | null {
     const escaped = componentName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const match = rscText.match(
-      new RegExp(`^([0-9a-fA-F]+):I\\[\\d+,\\[[^\\]]*\\],"${escaped}"\\]`, 'm'),
+
+    // 1) Inline form: <hex>:I[<mod>,[...],"ComponentName"]
+    //    Capture groups: [1] = row id, [2] = module id
+    const direct = rscText.match(
+      new RegExp(
+        `^([0-9a-fA-F]+):I\\[(\\d+),\\[[^\\]]*\\],"${escaped}"\\]`,
+        'm',
+      ),
     );
-    return match ? match[1] : null;
+    if (direct) return direct[1];
+
+    // 2) Dedupe form: <hex>:"ComponentName"  then  <hex>:I[<mod>,[...],"$<hex>"]
+    const def = rscText.match(new RegExp(`^([0-9a-fA-F]+):"${escaped}"$`, 'm'));
+    if (!def) return null;
+
+    const ref = def[1];
+    const indirect = rscText.match(
+      new RegExp(
+        `^([0-9a-fA-F]+):I\\[(\\d+),\\[[^\\]]*\\],"\\$${ref}"\\]`,
+        'm',
+      ),
+    );
+    return indirect ? indirect[1] : null; // or indirect[2]
   }
 
   private findSeriesClientId(rscText: string): string | null {
@@ -519,16 +547,19 @@ class Noveldex implements Plugin.PluginBase {
     chapters: NoveldexChapter[],
     base: string,
   ): Plugin.ChapterItem[] {
-    return chapters.map(chapter => {
-      const accessible = chapter.hasAccess !== false;
-      const title = chapter.title || 'Untitled';
-      return {
-        name: accessible ? title : `🔒 ${title}`,
-        path: `${base}/chapter/${chapter.number}`,
-        releaseTime: chapter.publishedAt,
-        chapterNumber: chapter.number,
-      };
-    });
+    const hideLocked = storage.get('hideLocked');
+    return chapters
+      .filter(chapter => !(hideLocked && chapter.hasAccess === false))
+      .map(chapter => {
+        const accessible = chapter.hasAccess !== false;
+        const title = chapter.title || 'Untitled';
+        return {
+          name: accessible ? title : `🔒 ${title}`,
+          path: `${base}/chapter/${chapter.number}`,
+          releaseTime: chapter.publishedAt,
+          chapterNumber: chapter.number,
+        };
+      });
   }
 
   // Convert NovelDex's raw status strings into the framework's NovelStatus enum.
@@ -576,9 +607,7 @@ class Noveldex implements Plugin.PluginBase {
     return pageData.initialSeries.map(s => ({
       name: s.title,
       path: `/series/novel/${s.urlSlug}`,
-      cover: s.coverImage
-        ? new URL(s.coverImage, this.site).href
-        : defaultCover,
+      cover: s.coverImage ? new URL(s.coverImage, this.site).href : undefined,
     }));
   }
 
@@ -675,13 +704,16 @@ class Noveldex implements Plugin.PluginBase {
     });
 
     const clrNovelPath = novelPath.split('?')[0];
+    const hideLocked = storage.get('hideLocked');
 
-    return chapters.map(chapter => ({
-      name: chapter.title || 'Untitled',
-      path: `${clrNovelPath}/chapter/${chapter.number}`,
-      releaseTime: chapter.publishedAt,
-      chapterNumber: chapter.number,
-    }));
+    return chapters
+      .filter(chapter => !(hideLocked && chapter.hasAccess === false))
+      .map(chapter => ({
+        name: chapter.title || 'Untitled',
+        path: `${clrNovelPath}/chapter/${chapter.number}`,
+        releaseTime: chapter.publishedAt,
+        chapterNumber: chapter.number,
+      }));
   }
 
   private async parseNovelFromHtml(
@@ -732,7 +764,7 @@ class Noveldex implements Plugin.PluginBase {
     return {
       path: novelPath,
       name: title || seriesData?.title || 'Untitled',
-      cover: cover || defaultCover,
+      cover,
       status: this.mapStatus(seriesData?.status),
       summary: description,
       genres: genres.join(', '),
@@ -774,7 +806,7 @@ class Noveldex implements Plugin.PluginBase {
 
         const cover = s.coverImage
           ? new URL(s.coverImage, this.site).href
-          : defaultCover;
+          : undefined;
 
         const description = (s.description || '')
           .replace(/\\r\\n/g, '\n')
@@ -971,9 +1003,7 @@ class Noveldex implements Plugin.PluginBase {
     return page.initialSeries.map(s => ({
       name: s.title,
       path: `/series/novel/${s.urlSlug}`,
-      cover: s.coverImage
-        ? new URL(s.coverImage, this.site).href
-        : defaultCover,
+      cover: s.coverImage ? new URL(s.coverImage, this.site).href : undefined,
     }));
   }
 

@@ -131,6 +131,8 @@ export default tseslint.config(
   {
     ignores: [
       '.js',
+      '.dist',
+      'dist',
       'docs',
       'proxy_server.js',
       'plugins/*/*\\[*\\]*.ts', // Files with square brackets in their names
@@ -153,6 +155,10 @@ export default tseslint.config(
             {
               group: ['@/lib/fetch*'],
               message: 'Use @libs/fetch instead of @/lib/fetch',
+            },
+            {
+              group: ['@/lib/pluginError*'],
+              message: 'Use @libs/pluginError instead of @/lib/pluginError',
             },
           ],
         },
@@ -183,6 +189,10 @@ export default tseslint.config(
             {
               group: ['@/lib/fetch*'],
               message: 'Use @libs/fetch instead of @/lib/fetch',
+            },
+            {
+              group: ['@/lib/pluginError*'],
+              message: 'Use @libs/pluginError instead of @/lib/pluginError',
             },
           ],
         },

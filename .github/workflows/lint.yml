@@ -47,5 +47,20 @@ jobs:
           reporter: github-pr-review 
           eslint_flags: "${{ steps.changed-files.outputs.all_changed_files }}"
           filter_mode: diff_context 
-          fail_on_error: false
+          fail_level: none
+
+      - name: Fail On Plugin ESLint Errors
+        if: github.event_name == 'pull_request' && steps.changed-files.outputs.any_changed == 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          tmp_list="$(mktemp)"
+          trap 'rm -f "${tmp_list}"' EXIT
+          git diff -z --name-only --diff-filter=ACMR "${BASE_SHA}...HEAD" -- \
+            'plugins/**/*.ts' \
+            ':!plugins/*/*\[*\]*.ts' > "${tmp_list}"
+          mapfile -d '' -t changed_plugins < "${tmp_list}"
+          if [ "${#changed_plugins[@]}" -gt 0 ]; then
+            ./node_modules/.bin/eslint --no-warn-ignored -- "${changed_plugins[@]}"
+          fi
           
