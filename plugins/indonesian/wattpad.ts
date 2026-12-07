@@ -71,7 +71,7 @@ const cleanChapterHtml = (html: string, baseUrl: string): string => {
 
   content.find('img').each((_, el) => {
     const img = $(el);
-    const src = img.attr('src');
+    const src = img.attr('src') || '';
     // Wattpad leaves image placeholders with an empty src.
     if (!src.trim()) {
       img.remove();
