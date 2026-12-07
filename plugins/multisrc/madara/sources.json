@@ -88,14 +88,6 @@
     }
   },
   {
-    "id": "wuxiaworld.site",
-    "sourceSite": "https://wuxiaworld.site/",
-    "sourceName": "WuxiaWorld.Site",
-    "options": {
-      "useNewChapterEndpoint": true
-    }
-  },
-  {
     "id": "mysticalmerries",
     "sourceSite": "https://mysticalmerries.com/",
     "sourceName": "MysticalSeries",
