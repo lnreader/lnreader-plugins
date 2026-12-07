@@ -1,4 +1,4 @@
-$current=$(git rev-parse --abbrev-ref HEAD)
+﻿$current=$(git rev-parse --abbrev-ref HEAD)
 $version=$(node -e "console.log(require('./package.json').version);")
 $dist="plugins/v$($version)"
 
@@ -21,6 +21,10 @@ git reset
 rm -r -fo .js
 npm run clean:multisrc
 npm run build:multisrc
+if ($LASTEXITCODE -ne 0) {
+    echo "❌ ERROR: Multisrc plugin generation failed"
+    exit 1
+}
 echo "Compiling TypeScript..."
 npx tsc --project tsconfig.production.json
 npm run build:manifest

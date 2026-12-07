@@ -1,5 +1,6 @@
 import path from 'path';
 import fs from 'fs';
+import { fileURLToPath, pathToFileURL } from 'url';
 
 // type GeneratedScript = {
 //   lang: string;
@@ -13,10 +14,22 @@ const isScriptGenerator = s => {
   return !!s && typeof s === 'function';
 };
 
-const generate = async name => {
+export const generate = async (
+  name,
+  {
+    multisrcDir = path.resolve('./plugins/multisrc'),
+    pluginsDir = path.resolve('./plugins'),
+  } = {},
+) => {
   try {
-    const generateAll = (await import(`./${name}/generator.js`)).generateAll;
-    if (!isScriptGenerator(generateAll)) return false;
+    const generatorUrl = pathToFileURL(
+      path.join(multisrcDir, name, 'generator.js'),
+    ).href;
+    const generateAll = (await import(generatorUrl)).generateAll;
+    if (!isScriptGenerator(generateAll)) {
+      console.error(`${name} is broken! Missing generateAll export\n`);
+      return false;
+    }
     const sources = generateAll();
     for (let source of sources) {
       const { lang, filename, pluginScript } = source;
@@ -24,36 +37,54 @@ const generate = async name => {
         console.warn(name, ': lang, filename, pluginScript are required!');
         continue;
       }
-      const pluginsDir = './plugins';
       const filePath = path.join(
         pluginsDir,
         lang.toLowerCase(),
         filename.replace(/[\s-.]+/g, '') + `[${name}].ts`,
       );
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
       fs.writeFileSync(filePath, pluginScript, { encoding: 'utf-8' });
     }
     return true;
   } catch (e) {
-    console.log(`${name} is broken! ${e}\n`);
+    console.error(`${name} is broken! ${e}\n`);
     return false;
   }
 };
 
-const MULTISRC_DIR = './plugins/multisrc';
-
-const run = async () => {
+export const run = async ({
+  multisrcDir = path.resolve('./plugins/multisrc'),
+  pluginsDir = path.resolve('./plugins'),
+} = {}) => {
   const sources = fs
-    .readdirSync(MULTISRC_DIR)
+    .readdirSync(multisrcDir)
     .filter(
       name =>
-        fs.lstatSync(path.join(MULTISRC_DIR, name)).isDirectory() &&
+        fs.lstatSync(path.join(multisrcDir, name)).isDirectory() &&
         !name.endsWith('.broken'),
     );
 
+  const failed = [];
   for (let name of sources) {
-    const success = await generate(name);
+    const success = await generate(name, { multisrcDir, pluginsDir });
     if (success) console.log(`[${name}] OK`);
+    else failed.push(name);
   }
+
+  if (failed.length > 0) {
+    console.error(`Multisrc generation failed for: ${failed.join(', ')}`);
+    return false;
+  }
+  return true;
 };
 
-run();
+const isMain =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMain) {
+  const ok = await run();
+  if (!ok) {
+    process.exitCode = 1;
+  }
+}
