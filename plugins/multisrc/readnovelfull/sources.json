@@ -65,7 +65,7 @@
     "options": {
       "latestPage": "latest-release-novel",
       "searchPage": "search",
-      "chapterListing": "ajax-chapter-option"
+      "chapterListing": "ajax-chapter-option",
       "listClass": "fwn-archive-main"
     }
   },
