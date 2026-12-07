@@ -132,4 +132,28 @@ describe('generate-multisrc-plugins CLI', () => {
       assert.match(res.stdout + res.stderr, /noexport is broken!/);
     });
   });
+
+  it('exits 1 when a generator emits a source missing required output fields', async () => {
+    await withTempWorkspace(async tmpDir => {
+      const genDir = path.join(tmpDir, 'plugins', 'multisrc', 'skippedsrc');
+      await fs.mkdir(genDir, { recursive: true });
+      await fs.writeFile(
+        path.join(genDir, 'generator.js'),
+        [
+          'export const generateAll = () => [',
+          "  { lang: 'English', filename: '', pluginScript: '// missing filename' },",
+          '];',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const res = runGeneratorIn(tmpDir);
+      assert.equal(res.status, 1);
+      assert.match(
+        res.stdout + res.stderr,
+        /lang, filename, pluginScript are required!/,
+      );
+    });
+  });
 });
