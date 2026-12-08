@@ -5,6 +5,7 @@ import { NovelStatus } from '@libs/novelStatus';
 import { Filters, FilterTypes } from '@libs/filterInputs';
 import {
   PluginError,
+  assertNoChallenge,
   checkResponse,
   createPluginError,
 } from '@libs/pluginError';
@@ -102,7 +103,7 @@ class WattpadPlugin implements Plugin.PluginBase {
   name = 'Wattpad';
   icon = 'src/id/wattpad/icon.png';
   site = `${SITE}/`;
-  version = '1.0.0';
+  version = '1.0.1';
 
   filters = {
     category: {
@@ -124,7 +125,20 @@ class WattpadPlugin implements Plugin.PluginBase {
       headers: { Accept: 'application/json' },
     });
     checkResponse(response);
-    return (await response.json()) as T;
+    return this.readJson<T>(await response.text(), url, response);
+  }
+
+  /** A challenge page answers HTML even to `Accept: application/json`. */
+  private readJson<T>(text: string, url: string, response: Response): T {
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      assertNoChallenge(text, url, response.url);
+      throw createPluginError(PluginError.InvalidResponse, {
+        status: response.status,
+        url,
+      });
+    }
   }
 
   private toCards(payload: ApiList): Plugin.NovelItem[] {
@@ -188,7 +202,8 @@ class WattpadPlugin implements Plugin.PluginBase {
       throw createPluginError(PluginError.NovelNotFound, { url: novelPath });
     }
 
-    const response = await fetchApi(`${API}/stories/${id}`, {
+    const url = `${API}/stories/${id}`;
+    const response = await fetchApi(url, {
       headers: { Accept: 'application/json' },
     });
     // Wattpad answers 400 (not 404) for story ids that no longer exist.
@@ -199,7 +214,7 @@ class WattpadPlugin implements Plugin.PluginBase {
       });
     }
     checkResponse(response);
-    const story = (await response.json()) as ApiStory;
+    const story = this.readJson<ApiStory>(await response.text(), url, response);
 
     const chapters: Plugin.ChapterItem[] = (story.parts || [])
       .filter(part => part.id && !part.draft)
@@ -230,12 +245,24 @@ class WattpadPlugin implements Plugin.PluginBase {
       });
     }
 
-    const response = await fetchApi(`${SITE}/apiv2/storytext?id=${partId}`);
+    const url = `${SITE}/apiv2/storytext?id=${partId}`;
+    const response = await fetchApi(url);
     const body = await response.text();
-    if (!response.ok || !body.trim().startsWith('<')) {
+    // A challenge page is HTML too - never render it as a chapter.
+    assertNoChallenge(body, url, response.url);
+    // Wattpad answers 400 (not 404) for ids that no longer exist.
+    if (response.status === 400 || response.status === 404) {
       throw createPluginError(PluginError.ChapterNotFound, {
         status: response.status,
         url: `${SITE}/${partId}`,
+      });
+    }
+    // 429/503/401 must keep their own error codes instead of "not found".
+    checkResponse(response);
+    if (!body.trim().startsWith('<')) {
+      throw createPluginError(PluginError.InvalidResponse, {
+        status: response.status,
+        url,
       });
     }
 
@@ -260,10 +287,15 @@ class WattpadPlugin implements Plugin.PluginBase {
     return match ? Number(match[1]) : undefined;
   }
 
-  resolveUrl = (path: string): string =>
-    /^\d+$/.test(path)
+  /** Absolute URLs (EPUB cover) pass through; everything else resolves here. */
+  resolveUrl = (path: string): string => {
+    if (/^(?:https?:)?\/\//i.test(path)) {
+      return path.replace(/^\/\//, 'https://');
+    }
+    return /^\d+$/.test(path)
       ? `${SITE}/${path}`
       : `${SITE}/${path.replace(/^\/+/, '')}`;
+  };
 }
 
 export default new WattpadPlugin();
