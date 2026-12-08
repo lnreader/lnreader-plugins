@@ -1,0 +1,84 @@
+name: Multisrc Check
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - 'plugins/multisrc/**'
+      - 'scripts/generate-multisrc-plugins.test.js'
+      - 'package.json'
+      - '.github/workflows/multisrc-check.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  multisrc-check:
+    name: Multisrc Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
+
+      - name: Validate Multisrc JSON
+        run: |
+          node - <<'JS'
+          const fs = require('fs');
+          const path = require('path');
+
+          const errors = [];
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                walk(full);
+              } else if (entry.name.endsWith('.json')) {
+                try {
+                  JSON.parse(fs.readFileSync(full, 'utf8'));
+                } catch (err) {
+                  errors.push(`${full}: ${err.message}`);
+                }
+              }
+            }
+          }
+
+          walk('plugins/multisrc');
+          if (errors.length > 0) {
+            console.error('Invalid JSON file(s) under plugins/multisrc:');
+            for (const e of errors) console.error(`  - ${e}`);
+            process.exit(1);
+          }
+          console.log('All multisrc JSON files are valid.');
+          JS
+
+      - name: Generate Multisrc Plugins
+        run: |
+          log_file="$(mktemp)"
+          trap 'rm -f "${log_file}"' EXIT
+          set +e
+          node ./plugins/multisrc/generate-multisrc-plugins.js 2>&1 | tee "${log_file}"
+          gen_status=${PIPESTATUS[0]}
+          set -e
+          if [ "${gen_status}" -ne 0 ] || grep -qE 'is broken!|lang, filename, pluginScript are required!' "${log_file}"; then
+            echo "::error::Multisrc plugin generation failed."
+            exit 1
+          fi
+
+      - name: Run Multisrc Generator Tests
+        run: |
+          if [ -f scripts/generate-multisrc-plugins.test.js ]; then
+            node --test scripts/generate-multisrc-plugins.test.js
+          fi
