@@ -26,6 +26,7 @@
     "check:plugin": "node scripts/live-check-plugin.js",
     "test:plugin-error": "node --test scripts/plugin-error.test.js",
     "test:live-check": "node --test scripts/live-check-plugin.test.js",
+    "test:multisrc": "node --test scripts/generate-multisrc-plugins.test.js",
     "prepare": "husky"
   },
   "author": "LNReader",
