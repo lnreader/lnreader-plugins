@@ -21,6 +21,10 @@ git reset
 rm -r -fo .js
 npm run clean:multisrc
 npm run build:multisrc
+if ($LASTEXITCODE -ne 0) {
+    echo "❌ ERROR: Multisrc plugin generation failed"
+    exit 1
+}
 echo "Compiling TypeScript..."
 npx tsc --project tsconfig.production.json
 npm run build:manifest

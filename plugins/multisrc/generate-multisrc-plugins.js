@@ -1,5 +1,6 @@
 import path from 'path';
 import fs from 'fs';
+import { pathToFileURL } from 'url';
 
 // type GeneratedScript = {
 //   lang: string;
@@ -9,37 +10,45 @@ import fs from 'fs';
 
 // export type ScrpitGeneratorFunction = () => GeneratedScript[];
 
+const MULTISRC_DIR = path.resolve('./plugins/multisrc');
+const PLUGINS_DIR = path.resolve('./plugins');
+
 const isScriptGenerator = s => {
   return !!s && typeof s === 'function';
 };
 
 const generate = async name => {
   try {
-    const generateAll = (await import(`./${name}/generator.js`)).generateAll;
-    if (!isScriptGenerator(generateAll)) return false;
+    const generatorUrl = pathToFileURL(
+      path.join(MULTISRC_DIR, name, 'generator.js'),
+    ).href;
+    const generateAll = (await import(generatorUrl)).generateAll;
+    if (!isScriptGenerator(generateAll)) {
+      console.error(`${name} is broken! Missing generateAll export\n`);
+      return false;
+    }
     const sources = generateAll();
+    let hasInvalidSource = false;
     for (let source of sources) {
       const { lang, filename, pluginScript } = source;
       if (!lang || !filename || !pluginScript) {
-        console.warn(name, ': lang, filename, pluginScript are required!');
+        console.error(name, ': lang, filename, pluginScript are required!');
+        hasInvalidSource = true;
         continue;
       }
-      const pluginsDir = './plugins';
       const filePath = path.join(
-        pluginsDir,
+        PLUGINS_DIR,
         lang.toLowerCase(),
         filename.replace(/[\s-.]+/g, '') + `[${name}].ts`,
       );
       fs.writeFileSync(filePath, pluginScript, { encoding: 'utf-8' });
     }
-    return true;
+    return !hasInvalidSource;
   } catch (e) {
-    console.log(`${name} is broken! ${e}\n`);
+    console.error(`${name} is broken! ${e}\n`);
     return false;
   }
 };
-
-const MULTISRC_DIR = './plugins/multisrc';
 
 const run = async () => {
   const sources = fs
@@ -50,9 +59,16 @@ const run = async () => {
         !name.endsWith('.broken'),
     );
 
+  const failed = [];
   for (let name of sources) {
     const success = await generate(name);
     if (success) console.log(`[${name}] OK`);
+    else failed.push(name);
+  }
+
+  if (failed.length > 0) {
+    console.error(`Multisrc generation failed for: ${failed.join(', ')}`);
+    process.exitCode = 1;
   }
 };
 

@@ -30,7 +30,10 @@ if [[ "$1" == "--all-branches" ]]; then
         fi
         git stash pop
         npm run clean:multisrc
-        npm run build:multisrc
+        if ! npm run build:multisrc; then
+            echo "❌ ERROR: Multisrc plugin generation failed"
+            exit 1
+        fi
         echo "Compiling TypeScript..."
         npx tsc --project tsconfig.production.json
         echo "# $branch" >> $GITHUB_STEP_SUMMARY
@@ -81,7 +84,10 @@ fi
 git reset
 rm -rf .js
 npm run clean:multisrc
-npm run build:multisrc
+if ! npm run build:multisrc; then
+    echo "❌ ERROR: Multisrc plugin generation failed"
+    exit 1
+fi
 echo "Compiling TypeScript..."
 npx tsc --project tsconfig.production.json
 npm run build:manifest
