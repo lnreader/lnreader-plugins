@@ -13,6 +13,8 @@ const tagAutocompletePaths: Record<string, string> = {
   characters: 'character',
   relationships: 'relationship',
   additionalTags: 'freeform',
+  // The exclude box accepts any tag type; autocomplete searches freeform only.
+  excludedTags: 'freeform',
 };
 
 function setTagNames(
@@ -139,7 +141,7 @@ function pageError(
 class ArchiveOfOurOwn implements Plugin.PluginBase {
   id = 'archiveofourown';
   name = 'Archive Of Our Own';
-  version = '1.2.0';
+  version = '1.3.0';
   icon = 'src/en/ao3/icon.png';
   site = 'https://archiveofourown.org/';
 
@@ -219,6 +221,9 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
     setTagNames(params, 'character_names', filters.characters.value);
     setTagNames(params, 'relationship_names', filters.relationships.value);
     setTagNames(params, 'freeform_names', filters.additionalTags.value);
+    // AO3's search form has an exclude box next to every tag field; the plugin
+    // only ever sent the include half.
+    setTagNames(params, 'excluded_tag_names', filters.excludedTags.value);
     if (filters.singlechap.value) {
       params.set('work_search[single_chapter]', '1');
     }
@@ -300,8 +305,21 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
     // "Anonymous", which is the only thing left to read.
     novel.author =
       authors.join(', ') || byline.first().text().trim() || undefined;
-    novel.genres = Array.from(loadedCheerio('dd.freeform.tags li a.tag'))
-      .map(el => loadedCheerio(el).text().trim())
+    const tagText = (selector: string) =>
+      Array.from(loadedCheerio(selector))
+        .map(el => loadedCheerio(el).text().trim())
+        .filter(Boolean);
+
+    // The library filters by genre, and on AO3 the fandom is the axis people
+    // actually browse by, so fandoms and categories count as genres too.
+    // De-duped with indexOf rather than a Set: the plugin compiles at ES5
+    // without downlevelIteration, where spreading a Set is a type error.
+    novel.genres = [
+      ...tagText('dd.fandom.tags li a.tag'),
+      ...tagText('dd.category.tags li a.tag'),
+      ...tagText('dd.freeform.tags li a.tag'),
+    ]
+      .filter((tag, index, all) => all.indexOf(tag) === index)
       .join(',');
     // The blockquote is HTML: `.text()` flattens its <p> paragraphs and <br>
     // breaks, which runs separate sentences together. Turn both into newlines
@@ -321,24 +339,13 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
     // line between categories, and " · " between the items themselves. Commas
     // are part of the values ("past X/Y", "526,969"), so a comma-joined list
     // reads as one run-on line.
-    const fandom = Array.from(loadedCheerio('dd.fandom.tags li a.tag'))
-      .map(el => loadedCheerio(el).text().trim())
-      .join(' · ');
-    const rating = Array.from(loadedCheerio('dd.rating.tags li a.tag'))
-      .map(el => loadedCheerio(el).text().trim())
-      .join(' · ');
-    const warning = Array.from(loadedCheerio('dd.warning.tags li a.tag'))
-      .map(el => loadedCheerio(el).text().trim())
-      .join(' · ');
-    const series = Array.from(loadedCheerio('dd.series li a.tag'))
-      .map(el => loadedCheerio(el).text().trim())
-      .join(' · ');
-    const relation = Array.from(loadedCheerio('dd.relationship.tags li a.tag'))
-      .map(el => loadedCheerio(el).text().trim())
-      .join(' · ');
-    const character = Array.from(loadedCheerio('dd.character.tags li a.tag'))
-      .map(el => loadedCheerio(el).text().trim())
-      .join(' · ');
+    const tagList = (selector: string) => tagText(selector).join(' · ');
+    const fandom = tagList('dd.fandom.tags li a.tag');
+    const rating = tagList('dd.rating.tags li a.tag');
+    const warning = tagList('dd.warning.tags li a.tag');
+    const series = tagList('dd.series li a.tag');
+    const relation = tagList('dd.relationship.tags li a.tag');
+    const character = tagList('dd.character.tags li a.tag');
     // Stats are `dt`/`dd` pairs in `dl.stats`; the old `dd.stats li a.tag`
     // selector no longer exists anywhere on a work page.
     const stats = loadedCheerio('dl.stats dt')
@@ -816,6 +823,12 @@ class ArchiveOfOurOwn implements Plugin.PluginBase {
     additionalTags: {
       value: [],
       label: 'Additional Tags',
+      type: FilterTypes.MultiText,
+      autocomplete: true,
+    },
+    excludedTags: {
+      value: [],
+      label: 'Exclude Tags',
       type: FilterTypes.MultiText,
       autocomplete: true,
     },
