@@ -306,15 +306,27 @@ type Nodes = {
   }[];
 };
 
-const readerParagraphSelector =
-  '[id^="reader-area-"] p, .reader-area.touch-manipulation p, div.content-area p';
+// The reader box also holds hidden decoy paragraphs that have text before the
+// chapter does; waiting on them would read the page too early.
+const visibleParagraph =
+  'p:not([aria-hidden="true"]):not([aria-hidden="true"] p)';
+const readerParagraphSelector = [
+  '[id^="reader-area-"]',
+  '.reader-area.touch-manipulation',
+  'div.content-area',
+]
+  .map(box => `${box} ${visibleParagraph}`)
+  .join(', ');
+
+/** The reader page runs the site's own check first; this is the most it gets. */
+const WEBVIEW_TIMEOUT_MS = 60000;
 
 class FenrirRealmPlugin implements Plugin.PluginBase {
   id = 'fenrir';
   name = 'Fenrir Realm';
   icon = 'src/en/fenrirrealm/icon.png';
   site = 'https://fenrirealm.com';
-  version = '1.2.1';
+  version = '1.2.2';
   imageRequestInit?: Plugin.ImageRequestInit | undefined = undefined;
 
   private cachedReadToken: CachedReadToken | null = null;
@@ -834,7 +846,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     try {
       const res = await fetchViaWebview(this.resolveUrl(chapterPath), {
         waitForSelector: readerParagraphSelector,
-        timeoutMs: 15000,
+        timeoutMs: WEBVIEW_TIMEOUT_MS,
         settleMs: 400,
       });
       if (!res?.ok || !res.html) {
