@@ -39,6 +39,57 @@ const FAIL_PLUGIN_ERRORS = new Set([
 
 /** @typedef {'PASS' | 'FAIL' | 'INCONCLUSIVE'} StepStatus */
 
+/**
+ * Cloudflare detection for the plugin's own page loads. fetchApi/fetchText
+ * resolve for any HTTP status (see src/lib/fetch.ts), so a challenge page
+ * reaches the plugin as an ordinary response and parses to an empty result.
+ * Wrapping the global fetch lets the checker see those responses without
+ * changing what plugins receive.
+ */
+let currentStep = null;
+
+function describeCloudflareChallenge(res) {
+  if (res.headers.get('cf-mitigated')?.toLowerCase() === 'challenge') {
+    return `HTTP ${res.status} (Cloudflare challenge)`;
+  }
+  if (
+    (res.status === 403 || res.status === 503) &&
+    CLOUDFLARE_HEADER_HINTS.some(h => res.headers.has(h))
+  ) {
+    return `HTTP ${res.status} (Cloudflare)`;
+  }
+  return null;
+}
+
+function installChallengeDetector() {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (...args) => {
+    // Attribute the response to the step that sent the request, not to
+    // whichever step is current when a late response finally arrives.
+    const step = currentStep;
+    const res = await originalFetch(...args);
+    if (step && !step.blockedBy) {
+      const reason = describeCloudflareChallenge(res);
+      if (reason) step.blockedBy = reason;
+    }
+    return res;
+  };
+}
+
+/**
+ * A step that did not pass, but whose page loads were challenged by
+ * Cloudflare, says nothing about the plugin: report it as INCONCLUSIVE.
+ * Steps that passed, and failures with no observed challenge, are untouched.
+ */
+function reclassifyBlockedSteps(steps) {
+  for (const step of steps) {
+    if (step.status === 'FAIL' && step.blockedBy) {
+      step.status = 'INCONCLUSIVE';
+      step.detail = `Blocked by Cloudflare: ${step.blockedBy} (was: ${step.detail})`;
+    }
+  }
+}
+
 export function isNetworkOrBlockError(error) {
   const code = error?.code || error?.cause?.code;
   const message = String(error?.message || '');
@@ -143,7 +194,14 @@ async function loadPluginInstance(pluginPath) {
 }
 
 function makeStep(name) {
-  return { name, status: /** @type {StepStatus} */ ('FAIL'), detail: '' };
+  const step = {
+    name,
+    status: /** @type {StepStatus} */ ('FAIL'),
+    detail: '',
+    blockedBy: null,
+  };
+  currentStep = step;
+  return step;
 }
 
 /**
@@ -385,6 +443,7 @@ async function checkPlugin(pluginPath) {
     return result;
   }
 
+  currentStep = null;
   const probe = await probeSiteReachability(plugin.site);
   if (!probe.reachable) {
     const step = makeStep('siteReachability');
@@ -394,7 +453,12 @@ async function checkPlugin(pluginPath) {
     return result;
   }
 
-  result.steps = await runChecks(plugin);
+  try {
+    result.steps = await runChecks(plugin);
+  } finally {
+    currentStep = null;
+  }
+  reclassifyBlockedSteps(result.steps);
   return result;
 }
 
@@ -453,6 +517,7 @@ function printReport(results) {
 }
 
 async function main() {
+  installChallengeDetector();
   const pluginPaths = process.argv.slice(2);
   if (pluginPaths.length === 0) {
     console.error(
@@ -473,6 +538,8 @@ async function main() {
   // has a handle in that state crashes the process on Windows.
   process.exitCode = hasFail ? 1 : 0;
 }
+
+export { describeCloudflareChallenge, installChallengeDetector, checkPlugin };
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   main().catch(error => {
