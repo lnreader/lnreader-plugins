@@ -10,7 +10,7 @@ class NovelIdPlugin implements Plugin.PagePlugin {
   name = 'NovelID';
   icon = 'src/id/novelId/icon.png';
   site = SITE;
-  version = '1.0.1';
+  version = '1.0.2';
 
   private absolutePath(href: string | undefined): string | undefined {
     if (!href) return undefined;
@@ -71,10 +71,7 @@ class NovelIdPlugin implements Plugin.PagePlugin {
     return novels;
   }
 
-  async popularNovels(
-    pageNo: number,
-    _options: Plugin.PopularNovelsOptions,
-  ): Promise<Plugin.NovelItem[]> {
+  async popularNovels(pageNo: number): Promise<Plugin.NovelItem[]> {
     const page = Math.max(1, pageNo || 1);
     const url = page === 1 ? `${this.site}/` : `${this.site}/?page=${page}`;
     const response = await fetchApi(url);
@@ -134,13 +131,15 @@ class NovelIdPlugin implements Plugin.PagePlugin {
 
     const name = $('.detail-title').first().text().trim() || 'Untitled';
     const coverStyle = $('.detail-top').attr('style') ?? '';
-    const coverMatch = coverStyle.match(
-      /background-image\s*:\s*url\((['"]?)(.*?)\1\)/i,
-    );
+    // Match up to the last ")" so cover filenames containing "(...)" survive;
+    // a lazy match stops inside the name and resolves to the site root.
+    const coverMatch = coverStyle.match(/url\(([\s\S]*)\)/i);
     const coverFromImage =
       $('.detail-top img').first().attr('data-src') ||
       $('.detail-top img').first().attr('src');
-    const coverRaw = coverMatch?.[2] || coverFromImage;
+    const coverRaw = (coverMatch?.[1] || coverFromImage || '')
+      .trim()
+      .replace(/^['"]|['"]$/g, '');
 
     const author =
       $('.detail-author.web-author')
