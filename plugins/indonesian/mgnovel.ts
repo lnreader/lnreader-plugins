@@ -61,7 +61,7 @@ class MgNovelPlugin implements Plugin.PluginBase {
     const page = Math.max(1, pageNo);
     const genre = filters?.genre?.value || '';
     const status = filters?.status?.value || '';
-    const sort = showLatestNovels ? 'latest=1' : 'popular=1';
+    const sort = showLatestNovels ? 'latest' : 'popular';
 
     const params = new URLSearchParams({ [sort]: '1', page: String(page) });
     if (genre) params.set('genre', genre);

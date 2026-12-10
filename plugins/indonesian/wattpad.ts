@@ -230,10 +230,14 @@ class WattpadPlugin implements Plugin.PluginBase {
     return text;
   }
 
-  resolveUrl = (path: string): string =>
-    /^\d+$/.test(path)
+  resolveUrl = (path: string): string => {
+    if (/^(?:https?:)?\/\//i.test(path)) {
+      return path.replace(/^\/\//, 'https://');
+    }
+    return /^\d+$/.test(path)
       ? `${SITE}/${path}`
       : `${SITE}/${path.replace(/^\/+/, '')}`;
+  };
 
   filters = {
     category: {

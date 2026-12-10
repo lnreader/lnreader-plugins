@@ -34,7 +34,7 @@ class WBNovelPlugin implements Plugin.PluginBase {
   name = 'WBNovel';
   icon = 'src/id/wbnovel/icon.png?v=4';
   site = 'https://wbnovel.com/';
-  version = '2.4.6';
+  version = '2.6.0';
 
   private dateCache = new Map<string, string>();
 

@@ -24,7 +24,7 @@ class BacaLightNovelPlugin implements Plugin.PluginBase {
   name = 'Baca Light Novel';
   icon = 'src/id/bacalightnovel/icon.png?v=4';
   site = 'https://bacalightnovel.co/';
-  version = '1.1.19';
+  version = '1.3.0';
   imageRequestInit: Plugin.ImageRequestInit = {
     headers: {
       Referer: this.site,

@@ -187,9 +187,10 @@ class SoafpPlugin implements Plugin.PluginBase {
   ): Promise<Plugin.NovelItem[]> {
     const sort = showLatestNovels ? 'date' : filters?.sort?.value || 'date';
     const orderby = sort === 'title' ? 'title' : sort === 'id' ? 'id' : 'date';
+    const order = sort === 'title' ? 'asc' : 'desc';
     const url =
       `${SITE}/wp-json/wp/v2/novel?per_page=${PER_PAGE}&page=${pageNo}` +
-      `&orderby=${orderby}&order=desc` +
+      `&orderby=${orderby}&order=${order}` +
       `&_fields=id,slug,link,title,featured_img,genres,tags,statuses,date`;
     const novels = await this.fetchJson<WpNovel[]>(url);
     return toItems(novels);

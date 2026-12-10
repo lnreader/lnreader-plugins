@@ -137,7 +137,8 @@ class RanahNovelPlugin implements Plugin.PluginBase {
     } else {
       base = SITE + (SORT_URLS[sort] || SORT_URLS['']);
     }
-    const url = page > 1 ? `${base}?page=${page}` : base;
+    const url =
+      page > 1 ? `${base}${base.includes('?') ? '&' : '?'}page=${page}` : base;
 
     const html = await this.fetchHtml(url);
     return this.parseNovelCards(parseHTML(html));
@@ -256,7 +257,18 @@ class RanahNovelPlugin implements Plugin.PluginBase {
     // Try to fetch content from the MTL/source JSON endpoints first
     const jsonContent = await this.fetchChapterContent(path);
     if (jsonContent) {
-      return jsonContent;
+      // Wrap plain text paragraphs in <p> and sanitize for consistent output
+      const $json = parseHTML('<div></div>');
+      const jsonDiv = $json('div');
+      jsonContent
+        .split('\n\n')
+        .filter(Boolean)
+        .forEach(p => jsonDiv.append($json('<p>').text(p)));
+      const sanitized = sanitizeContent($json, jsonDiv, { baseUrl: url });
+      if (sanitized && !/belum punya terjemahan AI/i.test(sanitized)) {
+        return sanitized;
+      }
+      // Fall through to HTML parsing if sanitization fails
     }
 
     // Fallback: parse HTML (for chapters that have AI translation rendered server-side)
