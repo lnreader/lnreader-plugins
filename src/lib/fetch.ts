@@ -6,6 +6,7 @@ export type WebviewFetchOptions = {
   waitForSelector?: string;
   timeoutMs?: number;
   settleMs?: number;
+  userAgent?: string;
 };
 
 export type WebviewFetchResult = {
@@ -43,12 +44,14 @@ export type FetchInit = {
   headers?: Record<string, string | undefined> | Headers;
   method?: string;
   body?: FormData | string;
+  signal?: AbortSignal;
   [x: string]:
     | string
     | Record<string, string | undefined>
     | undefined
     | FormData
-    | Headers;
+    | Headers
+    | AbortSignal;
 };
 
 const makeInit = async (init?: FetchInit) => {
@@ -85,6 +88,17 @@ const makeInit = async (init?: FetchInit) => {
   return init;
 };
 
+// Retry once on a transport-level failure (DNS/connect/reset). HTTP error
+// statuses are returned untouched so callers keep their own handling.
+const fetchRetry = async (url: string, init?: FetchInit) => {
+  try {
+    return await fetch(url, init as RequestInit);
+  } catch (error) {
+    if ((init?.signal as AbortSignal | undefined)?.aborted) throw error;
+    return await fetch(url, init as RequestInit);
+  }
+};
+
 /**
  * Fetch with (Android) User Agent
  * @param url
@@ -94,7 +108,7 @@ const makeInit = async (init?: FetchInit) => {
 export async function fetchApi(url: string, init?: FetchInit) {
   init = await makeInit(init);
   console.log(url, init);
-  return await fetch(url, init as RequestInit);
+  return await fetchRetry(url, init);
 }
 
 /**
