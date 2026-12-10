@@ -118,6 +118,7 @@ class NovelRingan implements Plugin.PluginBase {
             waitForSelector?: string;
             timeoutMs?: number;
             settleMs?: number;
+            userAgent?: string;
           },
         ) => Promise<{ ok: boolean; html: string }>;
       }
@@ -129,6 +130,9 @@ class NovelRingan implements Plugin.PluginBase {
         waitForSelector: 'article',
         timeoutMs: 20000,
         settleMs: 1500,
+        userAgent:
+          'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 ' +
+          '(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
       });
       return result.ok && result.html ? result.html : undefined;
     } catch {

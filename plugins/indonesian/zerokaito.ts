@@ -375,7 +375,8 @@ class ZeroKaitoPlugin implements Plugin.PluginBase {
       if (!batch.length) break;
       entries.push(...batch);
       start += batch.length;
-      if (batch.length < FEED_PAGE) break;
+      // Do NOT break on short page; Blogger may return partial pages mid-feed.
+      // Only stop when feed is empty or we hit the page limit.
     }
     return entries;
   }

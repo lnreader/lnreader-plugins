@@ -215,13 +215,20 @@ class WattpadPlugin implements Plugin.PluginBase {
     const res = await fetchApi(url);
     const body = await res.text();
     assertNoChallenge(body, url, res.url);
-    checkResponse(res, { notFoundCode: PluginError.ChapterNotFound });
-    if (!body.trim().startsWith('<')) {
+
+    // Wattpad returns HTML for valid chapters, JSON/error for missing/private ones.
+    // Check body content first to correctly identify missing chapters regardless of HTTP status.
+    const trimmed = body.trim();
+    if (!trimmed.startsWith('<')) {
+      // JSON error response or empty - treat as not found
       throw createPluginError(PluginError.ChapterNotFound, {
         status: res.status,
         url,
       });
     }
+
+    // Valid HTML response - verify HTTP status
+    checkResponse(res, { notFoundCode: PluginError.ChapterNotFound });
 
     const text = sanitizeHtml(body, { baseUrl: `${SITE}/${partId}` });
     if (!text) {

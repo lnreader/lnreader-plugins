@@ -90,35 +90,45 @@ class SoafpPlugin implements Plugin.PluginBase {
   } satisfies Filters;
 
   private async fetchJson<T>(url: string): Promise<T> {
-    return this.fetchWithRetry(url, async u => {
-      const res = await fetchApi(u, { headers: HEADERS });
-      const text = await res.text();
-      assertNoChallenge(text);
-      checkResponse(res);
-      try {
-        return JSON.parse(text) as T;
-      } catch {
-        throw createPluginError(PluginError.InvalidResponse, { url: u });
-      }
-    });
+    return this.fetchWithRetry(
+      url,
+      async u => {
+        const res = await fetchApi(u, { headers: HEADERS });
+        const text = await res.text();
+        assertNoChallenge(text);
+        checkResponse(res);
+        try {
+          return JSON.parse(text) as T;
+        } catch {
+          throw createPluginError(PluginError.InvalidResponse, { url: u });
+        }
+      },
+      false,
+    ); // No WebView fallback for JSON endpoints
   }
 
   private async fetchHtml(url: string): Promise<string> {
-    return this.fetchWithRetry(url, async u => {
-      const res = await fetchApi(u, { headers: HEADERS });
-      const text = await res.text();
-      assertNoChallenge(text);
-      checkResponse(res);
-      return text;
-    });
+    return this.fetchWithRetry(
+      url,
+      async u => {
+        const res = await fetchApi(u, { headers: HEADERS });
+        const text = await res.text();
+        assertNoChallenge(text);
+        checkResponse(res);
+        return text;
+      },
+      true,
+    ); // WebView fallback for HTML endpoints
   }
 
   /**
    * Fetch with retry on 429/5xx and optional WebView fallback for Cloudflare challenges.
+   * @param allowWebview Whether to attempt WebView fallback on Cloudflare/Captcha (HTML endpoints only)
    */
   private async fetchWithRetry<T>(
     url: string,
     fetcher: (u: string) => Promise<T>,
+    allowWebview = false,
     maxRetries = 3,
   ): Promise<T> {
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -138,16 +148,16 @@ class SoafpPlugin implements Plugin.PluginBase {
           continue;
         }
 
-        // WebView fallback for Cloudflare/Captcha
+        // WebView fallback for Cloudflare/Captcha (HTML endpoints only)
         if (
+          allowWebview &&
           (code === PluginError.Captcha || code === PluginError.Cloudflare) &&
           attempt === maxRetries
         ) {
           const html = await this.fetchViaWebview(url);
           if (html) {
             assertNoChallenge(html, url, url);
-            // WebView fallback returned HTML for JSON endpoint - treat as failure
-            throw createPluginError(PluginError.InvalidResponse, { url });
+            return html as T;
           }
         }
 

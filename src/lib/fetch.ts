@@ -22,6 +22,8 @@ export async function fetchViaWebview(
     return { ok: false, html: '' };
   }
   try {
+    // Forward options (including userAgent) to the WebView client.
+    // The WebView client is responsible for applying the userAgent when fetching the target URL.
     const res = await fetch(`${window.location.origin}/webview-fetch`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
