@@ -39,15 +39,6 @@
     }
   },
   {
-    "id": "bacalightnovel",
-    "sourceSite": "https://bacalightnovel.co/",
-    "sourceName": "Baca Light Novel",
-    "options": {
-      "lang": "Indonesian",
-      "reverseChapters": true
-    }
-  },
-  {
     "id": "allnovelread",
     "sourceSite": "https://allnovelread.com/",
     "sourceName": "AllNovelRead",
