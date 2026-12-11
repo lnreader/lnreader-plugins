@@ -70,7 +70,7 @@ class WattpadPlugin implements Plugin.PluginBase {
   name = 'Wattpad';
   icon = 'src/id/wattpad/icon.png?v=4';
   site = `${SITE}/`;
-  version = '1.0.2';
+  version = '1.0.3';
 
   private async fetchJson<T>(url: string): Promise<T> {
     const res = await fetchApi(url, {
@@ -216,19 +216,19 @@ class WattpadPlugin implements Plugin.PluginBase {
     const body = await res.text();
     assertNoChallenge(body, url, res.url);
 
-    // Wattpad returns HTML for valid chapters, JSON/error for missing/private ones.
-    // Check body content first to correctly identify missing chapters regardless of HTTP status.
+    // Status first: 401/429/5xx must surface as sign-in/rate-limit/server errors,
+    // not as a deleted chapter. 404 is handled below as not found.
+    checkResponse(res, { notFoundCode: PluginError.ChapterNotFound });
+
+    // Wattpad answers a valid part with HTML and a missing/private part with a
+    // non-HTML body, both usually under 200.
     const trimmed = body.trim();
     if (!trimmed.startsWith('<')) {
-      // JSON error response or empty - treat as not found
       throw createPluginError(PluginError.ChapterNotFound, {
         status: res.status,
         url,
       });
     }
-
-    // Valid HTML response - verify HTTP status
-    checkResponse(res, { notFoundCode: PluginError.ChapterNotFound });
 
     const text = sanitizeHtml(body, { baseUrl: `${SITE}/${partId}` });
     if (!text) {
