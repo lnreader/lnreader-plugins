@@ -80,14 +80,6 @@
     }
   },
   {
-    "id": "wbnovel",
-    "sourceSite": "https://wbnovel.com/",
-    "sourceName": "WBNovel",
-    "options": {
-      "lang": "Indonesian"
-    }
-  },
-  {
     "id": "mysticalmerries",
     "sourceSite": "https://mysticalmerries.com/",
     "sourceName": "MysticalSeries",
