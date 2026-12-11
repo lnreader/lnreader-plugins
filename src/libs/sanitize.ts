@@ -51,6 +51,9 @@ export function sanitizeContent(
   if (options?.baseUrl) {
     content.find('img').each((_, el) => {
       const img = $(el);
+      // Copy lazy-load attribute to src before absolutizing.
+      const dataSrc = img.attr('data-src');
+      if (dataSrc && !img.attr('src')) img.attr('src', dataSrc);
       const src = img.attr('src');
       if (!src || src.startsWith('data:')) return;
       if (src.startsWith('//')) {
@@ -98,7 +101,8 @@ export function sanitizeContent(
         continue;
       }
       if (name === 'href' || name === 'src') {
-        const value = (el.attribs[name] || '')
+        // Strip control characters first to prevent U+FFFE bypass (e.g. java\uFFFEscript)
+        const value = stripControlChars(el.attribs[name] || '')
           .split('')
           .filter(c => c.charCodeAt(0) > 32)
           .join('')

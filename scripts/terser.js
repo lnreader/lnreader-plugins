@@ -64,10 +64,6 @@ function getSanitizeFallbackHelper() {
   const sanitizeSource = fs
     .readFileSync(path.join(REPO_ROOT, 'src/libs/sanitize.ts'), 'utf8')
     .replace(
-      /^\s*import\s+\{\s*Cheerio,\s*CheerioAPI,\s*load\s+as\s+parseHTML\s*\}\s+from\s+['"]cheerio['"];?\r?\n?/m,
-      '',
-    )
-    .replace(
       /^\s*import\s+type\s+\{\s*AnyNode\s*\}\s+from\s+['"]domhandler['"];?\r?\n?/m,
       '',
     );

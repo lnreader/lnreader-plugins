@@ -92,11 +92,16 @@ const makeInit = async (init?: FetchInit) => {
 
 // Retry once on a transport-level failure (DNS/connect/reset). HTTP error
 // statuses are returned untouched so callers keep their own handling.
+// Only retry safe/idempotent methods to avoid replaying non-idempotent requests
+// (e.g. POST with a consumed ticket).
 const fetchRetry = async (url: string, init?: FetchInit) => {
+  const method = (init?.method || 'GET').toUpperCase();
+  const isSafeMethod = method === 'GET' || method === 'HEAD';
   try {
     return await fetch(url, init as RequestInit);
   } catch (error) {
     if ((init?.signal as AbortSignal | undefined)?.aborted) throw error;
+    if (!isSafeMethod) throw error;
     return await fetch(url, init as RequestInit);
   }
 };
