@@ -6,6 +6,7 @@ export type WebviewFetchOptions = {
   waitForSelector?: string;
   timeoutMs?: number;
   settleMs?: number;
+  userAgent?: string;
 };
 
 export type WebviewFetchResult = {
@@ -21,6 +22,8 @@ export async function fetchViaWebview(
     return { ok: false, html: '' };
   }
   try {
+    // Forward options (including userAgent) to the WebView client.
+    // The WebView client is responsible for applying the userAgent when fetching the target URL.
     const res = await fetch(`${window.location.origin}/webview-fetch`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -43,12 +46,14 @@ export type FetchInit = {
   headers?: Record<string, string | undefined> | Headers;
   method?: string;
   body?: FormData | string;
+  signal?: AbortSignal;
   [x: string]:
     | string
     | Record<string, string | undefined>
     | undefined
     | FormData
-    | Headers;
+    | Headers
+    | AbortSignal;
 };
 
 const makeInit = async (init?: FetchInit) => {
@@ -85,6 +90,22 @@ const makeInit = async (init?: FetchInit) => {
   return init;
 };
 
+// Retry once on a transport-level failure (DNS/connect/reset). HTTP error
+// statuses are returned untouched so callers keep their own handling.
+// Only retry safe/idempotent methods to avoid replaying non-idempotent requests
+// (e.g. POST with a consumed ticket).
+const fetchRetry = async (url: string, init?: FetchInit) => {
+  const method = (init?.method || 'GET').toUpperCase();
+  const isSafeMethod = method === 'GET' || method === 'HEAD';
+  try {
+    return await fetch(url, init as RequestInit);
+  } catch (error) {
+    if ((init?.signal as AbortSignal | undefined)?.aborted) throw error;
+    if (!isSafeMethod) throw error;
+    return await fetch(url, init as RequestInit);
+  }
+};
+
 /**
  * Fetch with (Android) User Agent
  * @param url
@@ -94,7 +115,7 @@ const makeInit = async (init?: FetchInit) => {
 export async function fetchApi(url: string, init?: FetchInit) {
   init = await makeInit(init);
   console.log(url, init);
-  return await fetch(url, init as RequestInit);
+  return await fetchRetry(url, init);
 }
 
 /**
