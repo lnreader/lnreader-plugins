@@ -21,8 +21,11 @@ const config = {
 const PLUGIN_ERROR_REQUIRE_RE = /require\(\s*["']@libs\/pluginError["']\s*\)/g;
 const PLUGIN_ERROR_INJECTED_RE =
   /require\(\s*["']@libs\/pluginError["']\s*\)\s*\|\|/;
+const SANITIZE_REQUIRE_RE = /require\(\s*["']@libs\/sanitize["']\s*\)/g;
+const SANITIZE_INJECTED_RE = /require\(\s*["']@libs\/sanitize["']\s*\)\s*\|\|/;
 
 let cachedPluginErrorFallbackHelper;
+let cachedSanitizeFallbackHelper;
 
 function getPluginErrorFallbackHelper() {
   if (cachedPluginErrorFallbackHelper) {
@@ -54,6 +57,34 @@ function getPluginErrorFallbackHelper() {
   return cachedPluginErrorFallbackHelper;
 }
 
+function getSanitizeFallbackHelper() {
+  if (cachedSanitizeFallbackHelper) {
+    return cachedSanitizeFallbackHelper;
+  }
+  const sanitizeSource = fs
+    .readFileSync(path.join(REPO_ROOT, 'src/libs/sanitize.ts'), 'utf8')
+    .replace(
+      /^\s*import\s+\{\s*Cheerio,\s*CheerioAPI,\s*load\s+as\s+parseHTML\s*\}\s+from\s+['"]cheerio['"];?\r?\n?/m,
+      '',
+    )
+    .replace(
+      /^\s*import\s+type\s+\{\s*AnyNode\s*\}\s+from\s+['"]domhandler['"];?\r?\n?/m,
+      '',
+    );
+  const transpiled = ts.transpileModule(sanitizeSource, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES5,
+      module: ts.ModuleKind.CommonJS,
+      removeComments: true,
+      alwaysStrict: false,
+    },
+  }).outputText;
+
+  cachedSanitizeFallbackHelper = `var __sanitizeFallback = (function () {\nvar exports = {};\n${transpiled}\nreturn exports;\n})();`;
+
+  return cachedSanitizeFallbackHelper;
+}
+
 function injectPluginErrorFallback(code) {
   PLUGIN_ERROR_REQUIRE_RE.lastIndex = 0;
   if (
@@ -75,8 +106,31 @@ function injectPluginErrorFallback(code) {
   return `${helper}\n${rewritten}`;
 }
 
+function injectSanitizeFallback(code) {
+  SANITIZE_REQUIRE_RE.lastIndex = 0;
+  if (
+    code.indexOf('__sanitizeFallback') !== -1 ||
+    SANITIZE_INJECTED_RE.test(code) ||
+    !SANITIZE_REQUIRE_RE.test(code)
+  ) {
+    return code;
+  }
+  SANITIZE_REQUIRE_RE.lastIndex = 0;
+  const helper = getSanitizeFallbackHelper();
+  const rewritten = code.replace(
+    SANITIZE_REQUIRE_RE,
+    '(require("@libs/sanitize")||__sanitizeFallback)',
+  );
+  if (/^["']use strict["'];?/.test(rewritten)) {
+    return rewritten.replace(/^(["']use strict["'];?)/, `$1\n${helper}\n`);
+  }
+  return `${helper}\n${rewritten}`;
+}
+
 const minify = function (filePath) {
-  const code = injectPluginErrorFallback(fs.readFileSync(filePath).toString());
+  let code = fs.readFileSync(filePath).toString();
+  code = injectPluginErrorFallback(code);
+  code = injectSanitizeFallback(code);
   const result = minify_sync(code, config);
   fs.writeFileSync(filePath, result.code);
 };
