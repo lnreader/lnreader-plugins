@@ -95,6 +95,11 @@ const globalsHermes = [
   'FormData',
   'Headers',
   'Intl',
+  'Request',
+  'RequestInit',
+  'Response',
+  'TextDecoder',
+  'TextEncoder',
   'URL',
   'URLSearchParams',
   'WebSocket',
@@ -103,6 +108,8 @@ const globalsHermes = [
   '__dirname',
   '__fbBatchedBridgeConfig',
   'alert',
+  'atob',
+  'btoa',
   'cancelAnimationFrame',
   'cancelIdleCallback',
   'clearImmediate',
@@ -139,7 +146,7 @@ export default tseslint.config(
     ],
   },
   {
-    files: ['./plugins/*/*.ts', './plugins/multisrc/*/template.ts'],
+    files: ['plugins/*/*.ts', 'plugins/multisrc/*/template.ts'],
     rules: {
       'no-unused-vars': 'off',
       '@typescript-eslint/no-unused-vars': 'warn',
@@ -172,7 +179,7 @@ export default tseslint.config(
   },
   {
     files: ['**/*.{ts,tsx,mts,cts,js,cjs}'],
-    ignores: ['./plugins/*/*.ts', './plugins/multisrc/*/template.ts'],
+    ignores: ['plugins/*/*.ts', 'plugins/multisrc/*/template.ts'],
     rules: {
       'no-unused-vars': 'off',
       '@typescript-eslint/no-var-requires': 'off',
