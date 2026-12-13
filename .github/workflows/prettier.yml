@@ -31,7 +31,7 @@ jobs:
       - name: Check Code Formatting
         run: npx --yes prettier@3.2.5 --check "./src/**/*.{ts,tsx,js,css}"
 
-      - name: Check Changed Plugin Formatting
+      - name: Check Changed Plugin & Script Formatting
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -39,8 +39,9 @@ jobs:
           trap 'rm -f "${tmp_list}"' EXIT
           git diff -z --name-only --diff-filter=ACMR "${BASE_SHA}...HEAD" -- \
             'plugins/**/*.ts' \
-            ':!plugins/*/*\[*\]*.ts' > "${tmp_list}"
-          mapfile -d '' -t changed_plugins < "${tmp_list}"
-          if [ "${#changed_plugins[@]}" -gt 0 ]; then
-            npx --yes prettier@3.2.5 --check -- "${changed_plugins[@]}"
+            ':!plugins/*/*\[*\]*.ts' \
+            'scripts/**/*.js' > "${tmp_list}"
+          mapfile -d '' -t changed_files < "${tmp_list}"
+          if [ "${#changed_files[@]}" -gt 0 ]; then
+            npx --yes prettier@3.2.5 --check -- "${changed_files[@]}"
           fi
