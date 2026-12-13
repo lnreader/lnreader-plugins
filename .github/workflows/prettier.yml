@@ -40,7 +40,7 @@ jobs:
           git diff -z --name-only --diff-filter=ACMR "${BASE_SHA}...HEAD" -- \
             'plugins/**/*.ts' \
             ':!plugins/*/*\[*\]*.ts' \
-            'scripts/**/*.js' > "${tmp_list}"
+            ':(glob)scripts/**/*.js' > "${tmp_list}"
           mapfile -d '' -t changed_files < "${tmp_list}"
           if [ "${#changed_files[@]}" -gt 0 ]; then
             npx --yes prettier@3.2.5 --check -- "${changed_files[@]}"
