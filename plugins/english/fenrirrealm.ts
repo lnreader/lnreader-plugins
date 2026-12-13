@@ -372,9 +372,6 @@ const LEADING_WATERMARK_REGEX = new RegExp(
 );
 const STANDALONE_PROMO_CUE_REGEX =
   /\b(?:at|on|from|by|via|visit|read|only|source|free|chapter|story|novel|available|updated|published|content|hosted|original)\b/;
-const TRAILING_KNOWN_LEADIN_REGEX = new RegExp(
-  `(?:^|\\s+)${WATERMARK_LEADIN_TERMS}(?:[^.!?\\u2026"\\u201C\\u201D]|\\.(?=\\S)){0,90}$`,
-);
 const BARE_DOMAIN_WATERMARK_REGEX = new RegExp(
   `\\s*${NOVELFIRE_DOMAIN_PATTERN}`,
   'g',
@@ -416,13 +413,6 @@ function removeMatchesFromText(
   if (lastIndex === 0) return text;
   result += text.slice(lastIndex);
   return result;
-}
-
-function stripTrailingLeadIn(text: string): string {
-  const normalized = normalizeForWatermarkMatch(text);
-  const match = TRAILING_KNOWN_LEADIN_REGEX.exec(normalized);
-  if (!match) return text;
-  return text.slice(0, match.index);
 }
 
 function stripScrapedWatermarks(text: string): string {
@@ -484,56 +474,287 @@ function removeAttributionElements(
   });
 }
 
+const BLOCK_OR_BREAK_TAGS = new Set([
+  'br',
+  'hr',
+  'img',
+  'p',
+  'div',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'li',
+  'blockquote',
+  'section',
+  'article',
+  'pre',
+  'table',
+  'ul',
+  'ol',
+]);
+
+type TextNode = Extract<AnyNode, { type: 'text' }>;
+type TextSegment = {
+  node: TextNode;
+  text: string;
+};
+
+function applyRegexCutsToSegments(
+  segments: TextSegment[],
+  regex: RegExp,
+  keepGroup1: boolean,
+): boolean {
+  const fullText = segments.map(s => s.text).join('');
+  const normalized = normalizeForWatermarkMatch(fullText);
+  regex.lastIndex = 0;
+  const cuts: [number, number][] = [];
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(normalized)) !== null) {
+    if (match[0].length === 0) {
+      regex.lastIndex++;
+      continue;
+    }
+    const keepLen = keepGroup1 && match[1] ? match[1].length : 0;
+    const cutStart = match.index + keepLen;
+    const cutEnd = match.index + match[0].length;
+    if (cutEnd > cutStart) {
+      cuts.push([cutStart, cutEnd]);
+    }
+  }
+  if (cuts.length === 0) {
+    return false;
+  }
+
+  let offset = 0;
+  let cutIdx = 0;
+  for (const seg of segments) {
+    const segStart = offset;
+    const segEnd = offset + seg.text.length;
+    offset = segEnd;
+    while (cutIdx < cuts.length && cuts[cutIdx][1] <= segStart) {
+      cutIdx++;
+    }
+    if (cutIdx >= cuts.length || cuts[cutIdx][0] >= segEnd) {
+      continue;
+    }
+    let rebuilt = '';
+    let pos = segStart;
+    let idx = cutIdx;
+    while (idx < cuts.length && cuts[idx][0] < segEnd) {
+      const cutStart = cuts[idx][0];
+      const cutEnd = cuts[idx][1];
+      if (cutStart > pos) {
+        rebuilt += seg.text.slice(pos - segStart, cutStart - segStart);
+      }
+      if (cutEnd > pos) {
+        pos = cutEnd;
+      }
+      if (cutEnd > segEnd) {
+        break;
+      }
+      idx++;
+    }
+    if (pos < segEnd) {
+      rebuilt += seg.text.slice(pos - segStart);
+    }
+    seg.text = rebuilt;
+  }
+  return true;
+}
+
+function cleanTextSegments(segments: TextSegment[]): boolean {
+  if (segments.length === 0) {
+    return false;
+  }
+  if (segments.length === 1) {
+    const seg = segments[0];
+    const cleaned = stripScrapedWatermarks(seg.text);
+    if (cleaned !== seg.text) {
+      seg.node.data = cleaned;
+      return true;
+    }
+    return false;
+  }
+
+  const originalFull = segments.map(s => s.text).join('');
+  if (
+    originalFull.length < 13 ||
+    !WATERMARK_TLD_FAST_REGEX.test(originalFull) ||
+    !NOVELFIRE_DOMAIN_REGEX.test(normalizeForWatermarkMatch(originalFull))
+  ) {
+    return false;
+  }
+
+  let changed = applyRegexCutsToSegments(
+    segments,
+    KNOWN_LEADIN_WATERMARK_REGEX,
+    false,
+  );
+  const currentJoined = () => segments.map(s => s.text).join('');
+
+  let joined = currentJoined();
+  if (NOVELFIRE_DOMAIN_REGEX.test(normalizeForWatermarkMatch(joined))) {
+    if (
+      applyRegexCutsToSegments(segments, AFTER_BOUNDARY_WATERMARK_REGEX, true)
+    ) {
+      changed = true;
+      joined = currentJoined();
+    }
+  }
+  if (
+    joined.length <= 120 &&
+    STANDALONE_PROMO_CUE_REGEX.test(normalizeForWatermarkMatch(joined)) &&
+    NOVELFIRE_DOMAIN_REGEX.test(normalizeForWatermarkMatch(joined))
+  ) {
+    if (applyRegexCutsToSegments(segments, LEADING_WATERMARK_REGEX, false)) {
+      changed = true;
+      joined = currentJoined();
+    }
+  }
+  if (NOVELFIRE_DOMAIN_REGEX.test(normalizeForWatermarkMatch(joined))) {
+    if (
+      applyRegexCutsToSegments(segments, BARE_DOMAIN_WATERMARK_REGEX, false)
+    ) {
+      changed = true;
+      joined = currentJoined();
+    }
+  }
+
+  if (!changed) {
+    return false;
+  }
+
+  if (joined.trim() === '') {
+    for (const seg of segments) {
+      seg.node.data = '';
+    }
+    return true;
+  }
+
+  const firstIdx = segments.findIndex(s => s.text.length > 0);
+  if (firstIdx !== -1) {
+    if (firstIdx === 0 && /^[\s\u00A0]/.test(originalFull)) {
+      segments[firstIdx].text = segments[firstIdx].text.replace(
+        /^[\s\u00A0]+/,
+        ' ',
+      );
+    } else if (!/^[\s\u00A0]/.test(originalFull)) {
+      segments[firstIdx].text = segments[firstIdx].text.replace(
+        /^[\s\u00A0]+/,
+        '',
+      );
+    }
+  }
+
+  let lastIdx = -1;
+  for (let i = segments.length - 1; i >= 0; i--) {
+    if (segments[i].text.length > 0) {
+      lastIdx = i;
+      break;
+    }
+  }
+  if (lastIdx !== -1 && !/[\s\u00A0]$/.test(originalFull)) {
+    segments[lastIdx].text = segments[lastIdx].text.replace(/[\s\u00A0]+$/, '');
+  }
+
+  for (const seg of segments) {
+    if (seg.node.data !== seg.text) {
+      seg.node.data = seg.text;
+    }
+  }
+  return true;
+}
+
 function cleanNodeWatermarks(
   $: ReturnType<typeof loadCheerio>,
   node: AnyNode,
   stripInvisible: boolean,
 ): boolean {
-  if (node.type === 'text') {
-    const original = node.data || '';
-    const base = stripInvisible ? stripInvisibleChars(original) : original;
-    const cleaned = stripScrapedWatermarks(base);
-    if (cleaned !== base) {
-      node.data = cleaned;
-      return true;
-    }
-    if (base !== original) {
-      node.data = base;
-    }
-    return false;
-  }
-  if (node.type === 'tag') {
-    let watermarkRemoved = false;
-    const children = node.children ? node.children.slice() : [];
-    for (let i = 0; i < children.length; i++) {
-      const child = children[i];
-      if (cleanNodeWatermarks($, child, stripInvisible)) {
+  let watermarkRemoved = false;
+  let run: TextSegment[] = [];
+  const inlineTags: AnyNode[] = [];
+
+  const flushRun = () => {
+    if (run.length > 0) {
+      if (cleanTextSegments(run)) {
         watermarkRemoved = true;
-        if (child.parent == null && i > 0) {
-          const prev = children[i - 1];
-          if (prev.parent != null && prev.type === 'text' && prev.data) {
-            const trimmedLead = stripTrailingLeadIn(prev.data);
-            if (trimmedLead !== prev.data) {
-              prev.data = trimmedLead;
-            }
+      }
+      run = [];
+    }
+  };
+
+  const collect = (child: AnyNode) => {
+    if (child.type === 'text') {
+      const original = child.data || '';
+      const base = stripInvisible ? stripInvisibleChars(original) : original;
+      if (base !== original) {
+        child.data = base;
+      }
+      run.push({ node: child, text: base });
+      return;
+    }
+    if (child.type === 'tag') {
+      if (BLOCK_OR_BREAK_TAGS.has(child.name)) {
+        flushRun();
+        if (
+          child.name !== 'br' &&
+          child.name !== 'hr' &&
+          child.name !== 'img'
+        ) {
+          if (cleanNodeWatermarks($, child, stripInvisible)) {
+            watermarkRemoved = true;
+          }
+        }
+        return;
+      }
+      inlineTags.push(child);
+      const grandChildren = child.children ? child.children.slice() : [];
+      for (const gc of grandChildren) {
+        collect(gc);
+      }
+    }
+  };
+
+  if (node.type === 'text') {
+    collect(node);
+    flushRun();
+    return watermarkRemoved;
+  }
+
+  if ('children' in node && Array.isArray(node.children)) {
+    const children = node.children.slice();
+    for (const child of children) {
+      collect(child);
+    }
+    flushRun();
+
+    if (watermarkRemoved) {
+      for (let i = inlineTags.length - 1; i >= 0; i--) {
+        const inlineEl = $(inlineTags[i]);
+        if (
+          inlineEl.text().trim() === '' &&
+          inlineEl.find('img, br, hr').length === 0
+        ) {
+          inlineEl.remove();
+        }
+      }
+      if (node.type === 'tag') {
+        const $el = $(node);
+        if ($el.text().trim() === '' && $el.find('img, br, hr').length === 0) {
+          $el.remove();
+        } else if (node.name === 'p' && node.children?.length) {
+          const last = node.children[node.children.length - 1];
+          if (last.type === 'text' && last.data) {
+            last.data = last.data.replace(/[\s\u00A0]+$/, '');
           }
         }
       }
     }
-    if (watermarkRemoved) {
-      const $el = $(node);
-      if ($el.text().trim() === '' && $el.find('img, br, hr').length === 0) {
-        $el.remove();
-      } else if (node.name === 'p' && node.children?.length) {
-        const last = node.children[node.children.length - 1];
-        if (last.type === 'text' && last.data) {
-          last.data = last.data.replace(/[\s\u00A0]+$/, '');
-        }
-      }
-    }
-    return watermarkRemoved;
   }
-  return false;
+  return watermarkRemoved;
 }
 
 function cleanChapterHtml(html: string): string {
@@ -553,11 +774,10 @@ function cleanChapterHtml(html: string): string {
     WATERMARK_TLD_FAST_REGEX.test(sanitized) ||
     sanitized.indexOf('&#') !== -1
   ) {
-    $.root()
-      .contents()
-      .each((_, node) => {
-        cleanNodeWatermarks($, node, false);
-      });
+    const rootNode = $.root()[0];
+    if (rootNode) {
+      cleanNodeWatermarks($, rootNode, false);
+    }
   }
 
   return $.html().trim();
