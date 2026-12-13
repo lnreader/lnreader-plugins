@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { suggestMatchingPluginPaths } from './live-check-plugin.js';
+import {
+  loadPluginInstance,
+  parsePluginArgs,
+  suggestMatchingPluginPaths,
+} from './live-check-plugin.js';
 
 describe('live-check-plugin path suggestions', () => {
   it('suggests matching generated multisrc filenames when spaces differ', async () => {
@@ -70,6 +74,41 @@ describe('live-check-plugin path suggestions', () => {
       assert.ok(buildHint.includes('npm run build:multisrc'));
     } finally {
       await fs.rm(emptyDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('live-check-plugin CLI args and loader', () => {
+  it('strips literal `--` separator forwarded by pnpm', () => {
+    assert.deepEqual(
+      parsePluginArgs(['--', 'plugins/english/fenrirrealm.ts']),
+      ['plugins/english/fenrirrealm.ts'],
+    );
+    assert.deepEqual(parsePluginArgs(['--']), []);
+  });
+
+  it('loads a TypeScript plugin with mocked @libs overrides', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'live-check-load-'));
+    try {
+      const pluginFile = path.join(tmpDir, 'sample.ts');
+      await fs.writeFile(
+        pluginFile,
+        [
+          "import { fetchApi } from '@libs/fetch';",
+          'export default {',
+          "  id: 'sample',",
+          '  async ping() { return fetchApi("https://example.com"); },',
+          '};',
+        ].join('\n'),
+        'utf8',
+      );
+      const plugin = await loadPluginInstance(pluginFile, {
+        '@libs/fetch': { fetchApi: async url => `mock:${url}` },
+      });
+      assert.equal(plugin.id, 'sample');
+      assert.equal(await plugin.ping(), 'mock:https://example.com');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
 });

@@ -8,7 +8,7 @@
 
 import * as esbuild from 'esbuild';
 import { fileURLToPath } from 'url';
-import { createRequire } from 'module';
+import Module, { createRequire } from 'module';
 import path, { dirname } from 'path';
 import fs from 'fs/promises';
 import os from 'os';
@@ -101,8 +101,24 @@ async function withTimeout(promise, ms, label) {
   }
 }
 
-async function bundlePlugin(pluginPath) {
+async function bundlePlugin(pluginPath, externalModules = []) {
   const absPath = path.resolve(REPO_ROOT, pluginPath);
+  const externalSet = new Set(externalModules);
+  const plugins =
+    externalSet.size > 0
+      ? [
+          {
+            name: 'external-overrides',
+            setup(build) {
+              build.onResolve({ filter: /.*/ }, args =>
+                externalSet.has(args.path)
+                  ? { path: args.path, external: true }
+                  : null,
+              );
+            },
+          },
+        ]
+      : [];
   const result = await esbuild.build({
     entryPoints: [absPath],
     bundle: true,
@@ -111,6 +127,7 @@ async function bundlePlugin(pluginPath) {
     target: 'node22',
     write: false,
     logLevel: 'silent',
+    plugins,
     alias: {
       '@libs': path.join(REPO_ROOT, 'src/libs'),
       '@': path.join(REPO_ROOT, 'src'),
@@ -126,9 +143,19 @@ async function bundlePlugin(pluginPath) {
   return tmpFile;
 }
 
-async function loadPluginInstance(pluginPath) {
-  const bundledPath = await bundlePlugin(pluginPath);
+export async function loadPluginInstance(pluginPath, overrides) {
+  const overrideKeys = overrides ? Object.keys(overrides) : [];
+  const bundledPath = await bundlePlugin(pluginPath, overrideKeys);
+  const originalLoad = Module._load;
   try {
+    if (overrideKeys.length > 0) {
+      Module._load = function patchedLoad(request, parent, isMain) {
+        if (Object.prototype.hasOwnProperty.call(overrides, request)) {
+          return overrides[request];
+        }
+        return originalLoad.call(this, request, parent, isMain);
+      };
+    }
     // Plain CJS require(), not ESM import() — importing a CJS module from an
     // ESM context wraps the whole `module.exports` as `.default` (so a
     // `default` *named* export inside it ends up double-nested at
@@ -137,6 +164,7 @@ async function loadPluginInstance(pluginPath) {
     const mod = require(bundledPath);
     return mod.default ?? mod;
   } finally {
+    Module._load = originalLoad;
     delete require.cache[require.resolve(bundledPath)];
     await fs.unlink(bundledPath).catch(() => undefined);
   }
@@ -452,8 +480,13 @@ function printReport(results) {
   return hasFail;
 }
 
+export function parsePluginArgs(argv) {
+  // pnpm forwards `--` literally into script arguments (`pnpm run check:plugin -- <file>`).
+  return argv.filter(arg => arg !== '--');
+}
+
 async function main() {
-  const pluginPaths = process.argv.slice(2);
+  const pluginPaths = parsePluginArgs(process.argv.slice(2));
   if (pluginPaths.length === 0) {
     console.error(
       'Usage: node scripts/live-check-plugin.mjs <plugin.ts> [more.ts...]',
