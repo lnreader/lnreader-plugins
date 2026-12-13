@@ -2,9 +2,15 @@ import * as fetchLib from '@libs/fetch';
 const { fetchApi } = fetchLib;
 import { Plugin } from '@/types/plugin';
 import { load as loadCheerio } from 'cheerio';
+import type { AnyNode } from 'domhandler';
 import { Filters, FilterTypes } from '@libs/filterInputs';
 import { storage } from '@libs/storage';
 import { gcm } from '@libs/aes';
+import {
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 
 const CONTENT_SALT_V1 = 'fr-content-v1';
 const FRAG_SALT_V1 = 'fr-frag-v1';
@@ -12,6 +18,87 @@ const CONTENT_SALT_V2 = 'fr-content-v2';
 const FRAG_SALT_V2 = 'fr-frag-v2';
 const AES_GCM_IV_LENGTH = 12;
 const AES_GCM_TAG_LENGTH = 16;
+const MINT_403_COOLDOWN_MS = 2 * 60 * 1000;
+
+const BASE64_CHARS =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const BASE64_LOOKUP = new Int16Array(128);
+for (let i = 0; i < BASE64_LOOKUP.length; i++) {
+  BASE64_LOOKUP[i] = -1;
+}
+for (let i = 0; i < BASE64_CHARS.length; i++) {
+  BASE64_LOOKUP[BASE64_CHARS.charCodeAt(i)] = i;
+}
+
+function utf8Encode(input: string): Uint8Array {
+  const out: number[] = [];
+  for (let i = 0; i < input.length; i++) {
+    let code = input.charCodeAt(i);
+    if (code < 0x80) {
+      out.push(code);
+    } else if (code < 0x800) {
+      out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (
+      code >= 0xd800 &&
+      code <= 0xdbff &&
+      i + 1 < input.length &&
+      input.charCodeAt(i + 1) >= 0xdc00 &&
+      input.charCodeAt(i + 1) <= 0xdfff
+    ) {
+      const low = input.charCodeAt(++i);
+      code = 0x10000 + (((code - 0xd800) << 10) | (low - 0xdc00));
+      out.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f),
+      );
+    } else {
+      out.push(
+        0xe0 | (code >> 12),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f),
+      );
+    }
+  }
+  return new Uint8Array(out);
+}
+
+function utf8Decode(bytes: Uint8Array): string {
+  const parts: string[] = [];
+  let i = 0;
+  while (i < bytes.length) {
+    const b0 = bytes[i++];
+    if (b0 < 0x80) {
+      parts.push(String.fromCharCode(b0));
+    } else if ((b0 & 0xe0) === 0xc0 && i < bytes.length) {
+      const b1 = bytes[i++];
+      parts.push(String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f)));
+    } else if ((b0 & 0xf0) === 0xe0 && i + 1 < bytes.length) {
+      const b1 = bytes[i++];
+      const b2 = bytes[i++];
+      parts.push(
+        String.fromCharCode(
+          ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f),
+        ),
+      );
+    } else if ((b0 & 0xf8) === 0xf0 && i + 2 < bytes.length) {
+      const b1 = bytes[i++];
+      const b2 = bytes[i++];
+      const b3 = bytes[i++];
+      const cp =
+        (((b0 & 0x07) << 18) |
+          ((b1 & 0x3f) << 12) |
+          ((b2 & 0x3f) << 6) |
+          (b3 & 0x3f)) -
+        0x10000;
+      parts.push(
+        String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff)),
+      );
+    }
+  }
+  return parts.join('');
+}
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
@@ -32,7 +119,7 @@ function rotr32(x: number, n: number): number {
 }
 
 function sha256Bytes(input: string): Uint8Array {
-  const bytes = new TextEncoder().encode(input);
+  const bytes = utf8Encode(input);
   const bitLen = bytes.length * 8;
   const padLen = (((bytes.length + 8) >> 6) + 1) << 6;
   const buf = new Uint8Array(padLen);
@@ -160,12 +247,24 @@ function unshuffleFragments(fragments: string[], seedStr: string): string {
 }
 
 function decodeBase64Bytes(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
+  const clean = b64.replace(/[\s=]+$/g, '').replace(/\s+/g, '');
+  const outLen = (clean.length * 3) >> 2;
+  const bytes = new Uint8Array(outLen);
+  let outIdx = 0;
+  let buffer = 0;
+  let bits = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const code = clean.charCodeAt(i);
+    const val = code < 128 ? BASE64_LOOKUP[code] : -1;
+    if (val < 0) continue;
+    buffer = (buffer << 6) | val;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes[outIdx++] = (buffer >> bits) & 0xff;
+    }
   }
-  return bytes;
+  return outIdx === bytes.length ? bytes : bytes.subarray(0, outIdx);
 }
 
 const INVISIBLE_CHARS_REGEX =
@@ -174,6 +273,336 @@ const INVISIBLE_CHARS_REGEX =
 
 function stripInvisibleChars(text: string): string {
   return text.replace(INVISIBLE_CHARS_REGEX, '');
+}
+
+const WATERMARK_HOMOGLYPH_MAP: Record<string, string> = {
+  '\u1D00': 'a',
+  '\u0299': 'b',
+  '\u1D04': 'c',
+  '\u1D05': 'd',
+  '\u1D07': 'e',
+  '\uA730': 'f',
+  '\u0262': 'g',
+  '\u029C': 'h',
+  '\u026A': 'i',
+  '\u1D0A': 'j',
+  '\u1D0B': 'k',
+  '\u029F': 'l',
+  '\u1D0D': 'm',
+  '\u0274': 'n',
+  '\u1D0F': 'o',
+  '\u1D18': 'p',
+  '\uA7AF': 'q',
+  '\u0280': 'r',
+  '\uA731': 's',
+  '\u1D1B': 't',
+  '\u1D1C': 'u',
+  '\u1D20': 'v',
+  '\u1D21': 'w',
+  '\u028F': 'y',
+  '\u1D22': 'z',
+  '\u0430': 'a',
+  '\u0410': 'a',
+  '\u0435': 'e',
+  '\u0415': 'e',
+  '\u043E': 'o',
+  '\u041E': 'o',
+  '\u0440': 'p',
+  '\u0420': 'p',
+  '\u0441': 'c',
+  '\u0421': 'c',
+  '\u0445': 'x',
+  '\u0425': 'x',
+  '\u0456': 'i',
+  '\u0406': 'i',
+  '\u0443': 'y',
+  '\u043D': 'h',
+  '\u041D': 'h',
+  '\u0422': 't',
+  '\u041C': 'm',
+};
+
+function normalizeForWatermarkMatch(text: string): string {
+  let out = '';
+  for (const ch of text) {
+    const mapped = WATERMARK_HOMOGLYPH_MAP[ch];
+    if (mapped) {
+      out += mapped;
+      continue;
+    }
+    const code = ch.charCodeAt(0);
+    if (code >= 0x41 && code <= 0x5a) {
+      out += String.fromCharCode(code + 32);
+    } else if (code >= 0xff01 && code <= 0xff5e) {
+      const ascii = code - 0xfee0;
+      out += String.fromCharCode(
+        ascii >= 0x41 && ascii <= 0x5a ? ascii + 32 : ascii,
+      );
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+const WATERMARK_SEP = '[^a-z0-9\\s<>]{0,3}';
+const WATERMARK_DOT = '(?:\\s*[^a-z0-9\\s<>]+\\s*)';
+const WATERMARK_LEADIN_TERMS =
+  '(?:this\\s+(?:chapter|novel|story|content)|read\\s+|original\\s+|get\\s+|find\\s+|visit\\s+|follow\\s+|continue\\s+|sourced?\\s+|the\\s+(?:source|original|official|latest|most)|new\\s+(?:novel|chapter)|for\\s+more|check\\s+out|discover\\s+|stay\\s+|enjoy\\s+|updated\\s+|published\\s+|hosted\\s+|exclusive\\s+|access\\s+|support\\s+|you\\s+can\\s+read|please\\s+read|if\\s+you\\s+want)';
+const NOVELFIRE_DOMAIN_PATTERN =
+  '(?:https?:\\/\\/)?(?:(?:www|m)\\.)?' +
+  `n${WATERMARK_SEP}[o0]${WATERMARK_SEP}v${WATERMARK_SEP}[e3]${WATERMARK_SEP}[li1|]${WATERMARK_SEP}` +
+  '(?:\\s*[^a-z0-9\\s<>]+\\s*)?' +
+  `f${WATERMARK_SEP}[i1l|]${WATERMARK_SEP}r${WATERMARK_SEP}[e3]${WATERMARK_SEP}` +
+  `${WATERMARK_DOT}(?:net|com|org)` +
+  '(?:\\s+(?:for\\s+[^.!?\\u2026"\\u201C\\u201D\\n]{1,60}|to\\s+(?:read|continue|unlock|access|view|get)[^.!?\\u2026"\\u201C\\u201D\\n]{0,50}|directly|now|today))?' +
+  '[)\\]}>]*[.!?]?';
+const NOVELFIRE_DOMAIN_REGEX = new RegExp(NOVELFIRE_DOMAIN_PATTERN);
+const KNOWN_LEADIN_WATERMARK_REGEX = new RegExp(
+  `(?:^|\\s+)${WATERMARK_LEADIN_TERMS}(?:[^.!?\\u2026"\\u201C\\u201D]|\\.(?=\\S)){0,90}${NOVELFIRE_DOMAIN_PATTERN}`,
+  'g',
+);
+const AFTER_BOUNDARY_WATERMARK_REGEX = new RegExp(
+  `([.!?\\u2026]["\\u201D'\\u2019)\\]]*)(\\s+(?:[^.!?\\u2026"\\u201C\\u201D]|\\.(?=\\S)){0,100}${NOVELFIRE_DOMAIN_PATTERN})`,
+  'g',
+);
+const LEADING_WATERMARK_REGEX = new RegExp(
+  `^\\s*(?:[^.!?\\u2026"\\u201C\\u201D]|\\.(?=\\S)){0,80}${NOVELFIRE_DOMAIN_PATTERN}\\s*$`,
+  'g',
+);
+const STANDALONE_PROMO_CUE_REGEX =
+  /\b(?:at|on|from|by|via|visit|read|only|source|free|chapter|story|novel|available|updated|published|content|hosted|original)\b/;
+const TRAILING_KNOWN_LEADIN_REGEX = new RegExp(
+  `(?:^|\\s+)${WATERMARK_LEADIN_TERMS}(?:[^.!?\\u2026"\\u201C\\u201D]|\\.(?=\\S)){0,90}$`,
+);
+const BARE_DOMAIN_WATERMARK_REGEX = new RegExp(
+  `\\s*${NOVELFIRE_DOMAIN_PATTERN}`,
+  'g',
+);
+
+const FLAT_ARIA_HIDDEN_DIV_REGEX =
+  /<div\b[^>]*\baria-hidden=(?:"true"|'true')[^>]*>[^<]*<\/div>/gi;
+const STYLE_TAG_REGEX = /<style\b[^>]*>[\s\S]*?<\/style>/gi;
+const HIDDEN_ELEMENTS_SELECTOR =
+  '[aria-hidden="true"], .reader-attribution, [data-fr-attr], style, script';
+const READER_CONTAINER_SELECTOR =
+  '[id^="reader-area-"], .reader-area.touch-manipulation, div.content-area';
+const FIRST_NON_WS_BRACE_REGEX = /^\s*\{/;
+const CHAPTER_TITLE_PREFIX_REGEX = /^chapter [0-9]+ . /i;
+const WATERMARK_TLD_FAST_REGEX =
+  /[^a-z0-9\s<>]\s*(?:[n\u0274\uFF2E\uFF4E][e\u1D07\u0435\u0415\uFF25\uFF45][t\u1D1B\u0422\uFF34\uFF54]|[c\u1D04\u0441\u0421\uFF23\uFF43][o\u1D0F\u043E\u041E\uFF2F\uFF4F][m\u1D0D\u041C\uFF2D\uFF4D]|[o\u1D0F\u043E\u041E\uFF2F\uFF4F][r\u0280\uFF32\uFF52][g\u0262\uFF27\uFF47])/i;
+
+function removeMatchesFromText(
+  text: string,
+  regex: RegExp,
+  keepGroup1: boolean,
+): string {
+  const normalized = normalizeForWatermarkMatch(text);
+  regex.lastIndex = 0;
+  let result = '';
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(normalized)) !== null) {
+    if (match[0].length === 0) {
+      regex.lastIndex++;
+      continue;
+    }
+    const keepLen = keepGroup1 && match[1] ? match[1].length : 0;
+    const cutStart = match.index + keepLen;
+    const cutEnd = match.index + match[0].length;
+    result += text.slice(lastIndex, cutStart);
+    lastIndex = cutEnd;
+  }
+  if (lastIndex === 0) return text;
+  result += text.slice(lastIndex);
+  return result;
+}
+
+function stripTrailingLeadIn(text: string): string {
+  const normalized = normalizeForWatermarkMatch(text);
+  const match = TRAILING_KNOWN_LEADIN_REGEX.exec(normalized);
+  if (!match) return text;
+  return text.slice(0, match.index);
+}
+
+function stripScrapedWatermarks(text: string): string {
+  if (text.length < 13 || !WATERMARK_TLD_FAST_REGEX.test(text)) {
+    return text;
+  }
+  const normalizedInitial = normalizeForWatermarkMatch(text);
+  if (!NOVELFIRE_DOMAIN_REGEX.test(normalizedInitial)) {
+    return text;
+  }
+  let out = removeMatchesFromText(text, KNOWN_LEADIN_WATERMARK_REGEX, false);
+  if (NOVELFIRE_DOMAIN_REGEX.test(normalizeForWatermarkMatch(out))) {
+    out = removeMatchesFromText(out, AFTER_BOUNDARY_WATERMARK_REGEX, true);
+  }
+  if (
+    out.length <= 120 &&
+    STANDALONE_PROMO_CUE_REGEX.test(normalizeForWatermarkMatch(out)) &&
+    NOVELFIRE_DOMAIN_REGEX.test(normalizeForWatermarkMatch(out))
+  ) {
+    out = removeMatchesFromText(out, LEADING_WATERMARK_REGEX, false);
+  }
+  if (NOVELFIRE_DOMAIN_REGEX.test(normalizeForWatermarkMatch(out))) {
+    out = removeMatchesFromText(out, BARE_DOMAIN_WATERMARK_REGEX, false);
+  }
+  if (out.trim() === '') return '';
+  if (/^[\s\u00A0]/.test(text)) {
+    out = out.replace(/^[\s\u00A0]+/, ' ');
+  } else {
+    out = out.replace(/^[\s\u00A0]+/, '');
+  }
+  if (!/[\s\u00A0]$/.test(text)) {
+    out = out.replace(/[\s\u00A0]+$/, '');
+  }
+  return out;
+}
+
+function preStripRawHtml(html: string): string {
+  return html
+    .replace(FLAT_ARIA_HIDDEN_DIV_REGEX, '')
+    .replace(STYLE_TAG_REGEX, '');
+}
+
+function isAttributionText(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    trimmed.startsWith('Copy reference:') || trimmed.startsWith('Bookmark:')
+  );
+}
+
+function removeAttributionElements(
+  $: ReturnType<typeof loadCheerio>,
+  root?: ReturnType<ReturnType<typeof loadCheerio>>,
+): void {
+  const targets = root ? root.find('span, small') : $('p, div, span, small');
+  targets.each((_, el) => {
+    if (isAttributionText($(el).text())) {
+      $(el).remove();
+    }
+  });
+}
+
+function cleanNodeWatermarks(
+  $: ReturnType<typeof loadCheerio>,
+  node: AnyNode,
+  stripInvisible: boolean,
+): boolean {
+  if (node.type === 'text') {
+    const original = node.data || '';
+    const base = stripInvisible ? stripInvisibleChars(original) : original;
+    const cleaned = stripScrapedWatermarks(base);
+    if (cleaned !== base) {
+      node.data = cleaned;
+      return true;
+    }
+    if (base !== original) {
+      node.data = base;
+    }
+    return false;
+  }
+  if (node.type === 'tag') {
+    let watermarkRemoved = false;
+    const children = node.children ? node.children.slice() : [];
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (cleanNodeWatermarks($, child, stripInvisible)) {
+        watermarkRemoved = true;
+        if (child.parent == null && i > 0) {
+          const prev = children[i - 1];
+          if (prev.parent != null && prev.type === 'text' && prev.data) {
+            const trimmedLead = stripTrailingLeadIn(prev.data);
+            if (trimmedLead !== prev.data) {
+              prev.data = trimmedLead;
+            }
+          }
+        }
+      }
+    }
+    if (watermarkRemoved) {
+      const $el = $(node);
+      if ($el.text().trim() === '' && $el.find('img, br, hr').length === 0) {
+        $el.remove();
+      } else if (node.name === 'p' && node.children?.length) {
+        const last = node.children[node.children.length - 1];
+        if (last.type === 'text' && last.data) {
+          last.data = last.data.replace(/[\s\u00A0]+$/, '');
+        }
+      }
+    }
+    return watermarkRemoved;
+  }
+  return false;
+}
+
+function cleanChapterHtml(html: string): string {
+  const sanitized = stripInvisibleChars(preStripRawHtml(html));
+  const $ = loadCheerio(sanitized, null, false);
+
+  $(HIDDEN_ELEMENTS_SELECTOR).remove();
+
+  if (
+    sanitized.indexOf('Copy reference:') !== -1 ||
+    sanitized.indexOf('Bookmark:') !== -1
+  ) {
+    removeAttributionElements($);
+  }
+
+  if (
+    WATERMARK_TLD_FAST_REGEX.test(sanitized) ||
+    sanitized.indexOf('&#') !== -1
+  ) {
+    $.root()
+      .contents()
+      .each((_, node) => {
+        cleanNodeWatermarks($, node, false);
+      });
+  }
+
+  return $.html().trim();
+}
+
+function extractFromHtml(sourceHtml: string, isFragment: boolean): string {
+  const pre = preStripRawHtml(sourceHtml);
+  const $ = loadCheerio(pre, null, !isFragment);
+  const containers = $(READER_CONTAINER_SELECTOR);
+  if (containers.length === 0) {
+    return '';
+  }
+
+  containers.find(HIDDEN_ELEMENTS_SELECTOR).remove();
+
+  const paragraphs = $(readerParagraphSelector);
+  if (paragraphs.length === 0) {
+    return '';
+  }
+
+  const hasAttribText =
+    pre.indexOf('Copy reference:') !== -1 || pre.indexOf('Bookmark:') !== -1;
+  const parts: string[] = [];
+
+  paragraphs.each((_, el) => {
+    const $el = $(el);
+    if (hasAttribText) {
+      if (isAttributionText($el.text())) {
+        return;
+      }
+      removeAttributionElements($, $el);
+    }
+
+    cleanNodeWatermarks($, el, true);
+    if (el.parent == null) {
+      return;
+    }
+
+    const innerHtml = $el.html()?.trim();
+    if (innerHtml) {
+      parts.push(`<p>${innerHtml}</p>`);
+    }
+  });
+
+  return parts.join('\n');
 }
 
 function normalizeSlugPath(path: string): string {
@@ -192,7 +621,7 @@ function parseReadTokenPayload(token: string): ReadTokenPayload {
     if (!payloadPart) return { vid: '', cid: null, exp: null };
     const b64 = payloadPart.replace(/-/g, '+').replace(/_/g, '/');
     const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
-    const decoded = new TextDecoder().decode(decodeBase64Bytes(padded));
+    const decoded = utf8Decode(decodeBase64Bytes(padded));
     const parsed = JSON.parse(decoded);
     return {
       vid: typeof parsed?.vid === 'string' ? parsed.vid : '',
@@ -263,6 +692,7 @@ type APIChapterData = {
 
 type CachedReadToken = {
   value: string;
+  vid: string;
   expiresAt: number;
   cid: number | null;
 };
@@ -326,11 +756,14 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   name = 'Fenrir Realm';
   icon = 'src/en/fenrirrealm/icon.png';
   site = 'https://fenrirealm.com';
-  version = '1.2.2';
+  version = '1.2.3';
   imageRequestInit?: Plugin.ImageRequestInit | undefined = undefined;
 
   private cachedReadToken: CachedReadToken | null = null;
   private lastMintRefusal: Response | null = null;
+  private readTokenGetUnsupported = false;
+  private consecutiveMint403 = 0;
+  private mintCooldownUntil = 0;
 
   hideLocked = storage.get('hideLocked');
   pluginSettings = {
@@ -344,11 +777,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   //flag indicates whether access to LocalStorage, SesesionStorage is required.
   webStorageUtilized?: boolean;
 
-  private setCachedReadToken(
-    token: string,
-    expiresAt?: number | null,
-    cid?: number | null,
-  ): void {
+  private setCachedReadToken(token: string, expiresAt?: number | null): void {
     if (!token) return;
     const parsed = parseReadTokenPayload(token);
     const resolvedExp =
@@ -357,16 +786,11 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
         : parsed.exp !== null
           ? parsed.exp
           : Math.floor(Date.now() / 1000) + 300;
-    const resolvedCid =
-      parsed.cid !== null
-        ? parsed.cid
-        : typeof cid === 'number' && cid > 0
-          ? cid
-          : null;
     this.cachedReadToken = {
       value: token,
+      vid: parsed.vid,
       expiresAt: resolvedExp,
-      cid: resolvedCid,
+      cid: parsed.cid !== null ? parsed.cid : null,
     };
   }
 
@@ -392,15 +816,16 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     return value;
   }
 
-  private captureReadTokenHeader(res: Response, cid?: number | null): void {
+  private captureReadTokenHeader(res: Response): void {
     const issued = res.headers?.get?.('x-read-token-issued');
     if (!issued) return;
+    this.consecutiveMint403 = 0;
+    this.mintCooldownUntil = 0;
     const expHeader = res.headers?.get?.('x-read-token-expires-at');
     const parsedExp = expHeader ? parseInt(expHeader, 10) : NaN;
     this.setCachedReadToken(
       issued,
       Number.isFinite(parsedExp) ? parsedExp : null,
-      cid,
     );
   }
 
@@ -430,9 +855,57 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     return headers;
   }
 
+  private hasFetchViaWebview(): boolean {
+    const fetchViaWebview = (fetchLib as { fetchViaWebview?: unknown })
+      .fetchViaWebview;
+    return typeof fetchViaWebview === 'function';
+  }
+
+  private canAttemptMint(
+    remintTarget: string | number | null,
+    attemptedTarget: string | null | undefined,
+    initialRefused403: boolean,
+  ): boolean {
+    if (Date.now() < this.mintCooldownUntil) {
+      return false;
+    }
+    if (
+      initialRefused403 &&
+      (remintTarget == null ||
+        String(remintTarget) === String(attemptedTarget ?? ''))
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private createRateLimitedError(): Error {
+    return createPluginError(PluginError.RateLimited, {
+      status: 429,
+      message:
+        'Rate limited by Fenrir Realm (Too Many Attempts). Please wait a moment before loading more chapters.',
+    });
+  }
+
+  private async remintAndRefetch(
+    apiUrl: string,
+    remintTarget?: string | number | null,
+  ): Promise<Response | null> {
+    if (!(await this.mintReadToken(remintTarget))) {
+      return null;
+    }
+    const retryRes = await fetchApi(apiUrl, {
+      headers: this.buildChapterHeaders(),
+    });
+    if (retryRes.status === 429) {
+      throw this.createRateLimitedError();
+    }
+    this.captureReadTokenHeader(retryRes);
+    return retryRes;
+  }
+
   private async mintReadToken(
     chapterTarget?: string | number | null,
-    cid?: number | null,
   ): Promise<boolean> {
     this.lastMintRefusal = null;
     try {
@@ -477,16 +950,18 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       }
       if (data) {
         this.lastMintRefusal = null;
-        const numericId =
-          typeof cid === 'number' && cid > 0
-            ? cid
-            : typeof chapterTarget === 'number'
-              ? chapterTarget
-              : null;
-        this.setCachedReadToken(data.token, data.expires_at, numericId);
+        this.consecutiveMint403 = 0;
+        this.mintCooldownUntil = 0;
+        this.setCachedReadToken(data.token, data.expires_at);
         return true;
       }
       this.cachedReadToken = null;
+      if (this.lastMintRefusal?.status === 403 && this.hasFetchViaWebview()) {
+        this.consecutiveMint403++;
+        if (this.consecutiveMint403 >= 2) {
+          this.mintCooldownUntil = Date.now() + MINT_403_COOLDOWN_MS;
+        }
+      }
       return false;
     } catch {
       return false;
@@ -511,6 +986,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   ): Promise<string | null> {
     const cached = this.getCachedReadToken(chapterId);
     if (cached !== null) return cached;
+    if (this.readTokenGetUnsupported) return null;
     try {
       const headers: Record<string, string> = {
         'Accept': 'application/json',
@@ -523,13 +999,16 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
         method: 'GET',
         headers,
       });
+      if (res.status === 405) {
+        this.readTokenGetUnsupported = true;
+        return null;
+      }
       if (!res.ok) return null;
       const data = await res.json();
       if (data?.active && typeof data.token === 'string' && data.token !== '') {
         this.setCachedReadToken(
           data.token,
           typeof data.expires_at === 'number' ? data.expires_at : null,
-          chapterId ?? null,
         );
         return data.token;
       }
@@ -555,7 +1034,11 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   ): string | null {
     try {
       const isV2 = chapterData.content_scheme === 'fragmented-v2';
-      const vid = isV2 ? extractVidFromReadToken(token) : '';
+      const vid = isV2
+        ? this.cachedReadToken?.value === token
+          ? this.cachedReadToken.vid
+          : extractVidFromReadToken(token)
+        : '';
       const cid = this.getChapterCid(chapterData);
       const saltTarget =
         cid !== null && cid !== undefined
@@ -581,63 +1064,65 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
           ? `${token}:${vid}:${saltTarget}:${CONTENT_SALT_V2}`
           : `${token}:${saltTarget}:${CONTENT_SALT_V1}`;
       const keyBytes = sha256Bytes(keySeed);
-      const iv = raw.slice(0, AES_GCM_IV_LENGTH);
-      const ciphertextWithTag = raw.slice(AES_GCM_IV_LENGTH);
+      const iv = raw.subarray(0, AES_GCM_IV_LENGTH);
+      const ciphertextWithTag = raw.subarray(AES_GCM_IV_LENGTH);
       const decrypted = gcm(keyBytes, iv).decrypt(ciphertextWithTag);
-      return new TextDecoder().decode(decrypted);
+      return utf8Decode(decrypted);
     } catch {
       return null;
     }
   }
 
   private formatChapterContent(content: string): string {
-    try {
-      // Attempt 1: Handle legacy stringified TipTap JSON AST schema
-      const parsedContent: Chapter = JSON.parse(content);
-      if (
-        parsedContent.type === 'doc' ||
-        parsedContent.type === 'systemWindow'
-      ) {
-        const rendered = parsedContent.content
-          .map(node => {
-            if (node.type === 'paragraph') {
-              const innerHtml =
-                node.content
-                  ?.map(c => {
-                    if (c.type === 'text') {
-                      let text = c.text;
-                      if (c.marks) {
-                        for (const mark of c.marks) {
-                          if (mark.type === 'bold') text = `<b>${text}</b>`;
-                          if (mark.type === 'italic') text = `<i>${text}</i>`;
-                          if (mark.type === 'underline')
-                            text = `<u>${text}</u>`;
-                          if (mark.type === 'strike')
-                            text = `<strike>${text}</strike>`;
-                          if (mark.type === 'link')
-                            text = `<a href="${mark.attrs?.href}">${text}</a>`;
+    if (FIRST_NON_WS_BRACE_REGEX.test(content)) {
+      try {
+        // Attempt 1: Handle legacy stringified TipTap JSON AST schema
+        const parsedContent: Chapter = JSON.parse(content);
+        if (
+          parsedContent.type === 'doc' ||
+          parsedContent.type === 'systemWindow'
+        ) {
+          const rendered = parsedContent.content
+            .map(node => {
+              if (node.type === 'paragraph') {
+                const innerHtml =
+                  node.content
+                    ?.map(c => {
+                      if (c.type === 'text') {
+                        let text = c.text;
+                        if (c.marks) {
+                          for (const mark of c.marks) {
+                            if (mark.type === 'bold') text = `<b>${text}</b>`;
+                            if (mark.type === 'italic') text = `<i>${text}</i>`;
+                            if (mark.type === 'underline')
+                              text = `<u>${text}</u>`;
+                            if (mark.type === 'strike')
+                              text = `<strike>${text}</strike>`;
+                            if (mark.type === 'link')
+                              text = `<a href="${mark.attrs?.href}">${text}</a>`;
+                          }
                         }
+                        return text;
                       }
-                      return text;
-                    }
-                    if (c.type === 'hardBreak') return '<br>';
-                    return '';
-                  })
-                  .join('') || '';
-              return `<p>${innerHtml}</p>`;
-            }
-            if (node.type === 'heading') {
-              const level = node.attrs?.level || 1;
-              const innerHtml = node.content?.map(c => c.text).join('') || '';
-              return `<h${level}>${innerHtml}</h${level}>`;
-            }
-            return '';
-          })
-          .join('\n');
-        return stripInvisibleChars(rendered);
+                      if (c.type === 'hardBreak') return '<br>';
+                      return '';
+                    })
+                    .join('') || '';
+                return `<p>${innerHtml}</p>`;
+              }
+              if (node.type === 'heading') {
+                const level = node.attrs?.level || 1;
+                const innerHtml = node.content?.map(c => c.text).join('') || '';
+                return `<h${level}>${innerHtml}</h${level}>`;
+              }
+              return '';
+            })
+            .join('\n');
+          return cleanChapterHtml(rendered);
+        }
+      } catch {
+        // Fall through to HTML cleaner
       }
-    } catch {
-      // Fall through to HTML cleaner
     }
 
     /**
@@ -647,23 +1132,9 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
      * 2. Inline `<style>` blocks
      * 3. Reader attributions / Copy references (`.reader-attribution`, `[data-fr-attr]`)
      * 4. Zero-width characters (`\u200B-\u200D\uFEFF`)
+     * 5. Scraped aggregator watermarks (e.g. `novel•fire.net`)
      */
-    const $ = loadCheerio(content);
-
-    $('[aria-hidden="true"]').remove();
-    $('.reader-attribution').remove();
-    $('[data-fr-attr]').remove();
-    $('style, script').remove();
-
-    $('p, div, span, small').each((_, el) => {
-      const text = $(el).text().trim();
-      if (text.startsWith('Copy reference:') || text.startsWith('Bookmark:')) {
-        $(el).remove();
-      }
-    });
-
-    const cleanedHtml = $.html() || content;
-    return stripInvisibleChars(cleanedHtml);
+    return cleanChapterHtml(content);
   }
 
   async popularNovels(
@@ -705,10 +1176,11 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     let cleanNovelPath = novelPath;
-    let apiRes = await fetchApi(
-      `${this.site}/api/new/v2/series/${novelPath}/chapters`,
-      {},
-    );
+    const [initialChaptersRes, initialSeriesRes] = await Promise.all([
+      fetchApi(`${this.site}/api/new/v2/series/${novelPath}/chapters`, {}),
+      fetchApi(`${this.site}/api/new/v2/series/${novelPath}`, {}),
+    ]);
+    let apiRes = initialChaptersRes;
 
     if (!apiRes.ok) {
       const slugMatch = novelPath.match(/^\d+-(.+)$/);
@@ -742,18 +1214,27 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       }
     }
 
-    const seriesData: APINovel = await fetchApi(
-      `${this.site}/api/new/v2/series/${cleanNovelPath}`,
-    ).then(r => r.json());
+    const seriesUrl = `${this.site}/api/new/v2/series/${cleanNovelPath}`;
+    const [seriesData, rawChapters]: [APINovel, APIChapter[]] =
+      await Promise.all([
+        cleanNovelPath === novelPath && initialSeriesRes.ok
+          ? initialSeriesRes.json()
+          : fetchApi(seriesUrl).then(r => {
+              checkResponse(r);
+              return r.json();
+            }),
+        apiRes.json(),
+      ]);
     const summaryCheerio = loadCheerio(seriesData.description || '');
+    const summaryParagraphs = summaryCheerio('p');
 
     const novel: Plugin.SourceNovel = {
       path: cleanNovelPath,
       name: seriesData.title || '',
       summary:
-        summaryCheerio('p').length > 0
-          ? summaryCheerio('p')
-              .map((_, el) => loadCheerio(el).text())
+        summaryParagraphs.length > 0
+          ? summaryParagraphs
+              .map((_, el) => summaryCheerio(el).text())
               .get()
               .join('\n\n')
           : summaryCheerio.text() || '',
@@ -763,7 +1244,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       status: seriesData.status || 'Unknown',
     };
 
-    let chapters = await apiRes.json();
+    let chapters = rawChapters;
 
     if (this.hideLocked) {
       chapters = chapters.filter((c: APIChapter) => !c.locked?.price);
@@ -785,7 +1266,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
             'Chapter ' +
             c.number +
             (c.title && c.title.trim() != 'Chapter ' + c.number
-              ? ' - ' + c.title.replace(/^chapter [0-9]+ . /i, '')
+              ? ' - ' + c.title.replace(CHAPTER_TITLE_PREFIX_REGEX, '')
               : ''),
           path: resolvedPath + (chapterTarget ? `~~${chapterTarget}` : ''),
           releaseTime: c.created_at,
@@ -803,26 +1284,18 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       return '';
     }
 
-    const loadedCheerio = loadCheerio(body);
-
-    // Clean up anti-scraping and watermark elements first
-    loadedCheerio('[aria-hidden="true"]').remove();
-    loadedCheerio('.reader-attribution').remove();
-    loadedCheerio('[data-fr-attr]').remove();
-
-    const chapterText = loadedCheerio(readerParagraphSelector)
-      .map((_, el) => {
-        const html = loadedCheerio(el).html()?.trim();
-        return html ? `<p>${html}</p>` : '';
-      })
-      .get()
-      .filter(Boolean)
-      .join('\n');
-
-    if (!chapterText) {
-      return '';
+    const markerIdx = body.indexOf('id="reader-area-');
+    if (markerIdx !== -1) {
+      const tagStart = body.lastIndexOf('<', markerIdx);
+      if (tagStart !== -1) {
+        const sliced = extractFromHtml(body.slice(tagStart), true);
+        if (sliced) {
+          return sliced;
+        }
+      }
     }
-    return stripInvisibleChars(chapterText);
+
+    return extractFromHtml(body, false);
   }
 
   private async fetchChapterViaWebview(
@@ -853,7 +1326,12 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
         return null;
       }
       const extracted = this.extractChapterHtml(res.html);
-      return extracted || null;
+      if (extracted) {
+        this.consecutiveMint403 = 0;
+        this.mintCooldownUntil = 0;
+        return extracted;
+      }
+      return null;
     } catch {
       return null;
     }
@@ -882,8 +1360,17 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     const initialCid =
       chapterId && /^\d+$/.test(chapterId) ? parseInt(chapterId, 10) : null;
 
-    if (this.getCachedReadToken(initialCid) === null) {
-      await this.mintReadToken(chapterId || null, initialCid);
+    let attemptedMintTarget: string | null | undefined;
+    let initialMintRefused403 = false;
+    if (
+      this.getCachedReadToken(initialCid) === null &&
+      Date.now() >= this.mintCooldownUntil
+    ) {
+      attemptedMintTarget = chapterId || null;
+      const minted = await this.mintReadToken(attemptedMintTarget);
+      if (!minted && this.lastMintRefusal?.status === 403) {
+        initialMintRefused403 = true;
+      }
     }
 
     let res = await fetchApi(apiUrl, { headers: this.buildChapterHeaders() });
@@ -922,23 +1409,17 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     }
 
     if (res.status === 429) {
-      throw new Error(
-        'Rate limited by Fenrir Realm (Too Many Attempts). Please wait a moment before loading more chapters.',
-      );
+      throw this.createRateLimitedError();
     }
 
-    this.captureReadTokenHeader(res, initialCid);
+    this.captureReadTokenHeader(res);
 
     if (res.status === 403) {
-      const minted = await this.mintReadToken(chapterId || null, initialCid);
-      if (minted) {
-        res = await fetchApi(apiUrl, { headers: this.buildChapterHeaders() });
-        if (res.status === 429) {
-          throw new Error(
-            'Rate limited by Fenrir Realm (Too Many Attempts). Please wait a moment before loading more chapters.',
-          );
+      if (!initialMintRefused403 && Date.now() >= this.mintCooldownUntil) {
+        const retryRes = await this.remintAndRefetch(apiUrl, chapterId || null);
+        if (retryRes) {
+          res = retryRes;
         }
-        this.captureReadTokenHeader(res, initialCid);
       }
       if (!res.ok && res.status === 403) {
         return this.fetchViaWebviewOrThrow(
@@ -954,8 +1435,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
 
     if (res.ok) {
       let json: APIChapterData = await res.json();
-      const chapterCid = this.getChapterCid(json);
-      this.captureReadTokenHeader(res, chapterCid);
+      this.captureReadTokenHeader(res);
 
       if (json.content_format === 'locked') {
         if (
@@ -970,23 +1450,16 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
         }
 
         const remintTarget = this.resolveRemintTarget(json, chapterId);
-        const remintCid =
-          this.getChapterCid(json) || json.remint_chapter_id || initialCid;
-
-        const minted = await this.mintReadToken(remintTarget, remintCid);
-        if (minted) {
-          const retryRes = await fetchApi(apiUrl, {
-            headers: this.buildChapterHeaders(),
-          });
-          if (retryRes.status === 429) {
-            throw new Error(
-              'Rate limited by Fenrir Realm (Too Many Attempts). Please wait a moment before loading more chapters.',
-            );
-          }
-          if (retryRes.ok) {
+        if (
+          this.canAttemptMint(
+            remintTarget,
+            attemptedMintTarget,
+            initialMintRefused403,
+          )
+        ) {
+          const retryRes = await this.remintAndRefetch(apiUrl, remintTarget);
+          if (retryRes?.ok) {
             json = await retryRes.json();
-            const retryCid = this.getChapterCid(json);
-            this.captureReadTokenHeader(retryRes, retryCid);
           }
         }
       }
@@ -998,19 +1471,17 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
 
         if (!decrypted) {
           const remintTarget = this.resolveRemintTarget(json, chapterId);
-          if (await this.mintReadToken(remintTarget, tokenCid)) {
-            const retryRes = await fetchApi(apiUrl, {
-              headers: this.buildChapterHeaders(),
-            });
-            if (retryRes.status === 429) {
-              throw new Error(
-                'Rate limited by Fenrir Realm (Too Many Attempts). Please wait a moment before loading more chapters.',
-              );
-            }
-            if (retryRes.ok) {
+          if (
+            this.canAttemptMint(
+              remintTarget,
+              attemptedMintTarget,
+              initialMintRefused403,
+            )
+          ) {
+            const retryRes = await this.remintAndRefetch(apiUrl, remintTarget);
+            if (retryRes?.ok) {
               const retryJson: APIChapterData = await retryRes.json();
               const retryCid = this.getChapterCid(retryJson);
-              this.captureReadTokenHeader(retryRes, retryCid);
               if (retryJson.content_format === 'encrypted') {
                 const freshToken = await this.getReadToken(retryCid);
                 decrypted = freshToken
