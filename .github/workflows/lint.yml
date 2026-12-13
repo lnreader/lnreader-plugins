@@ -49,6 +49,13 @@ jobs:
           filter_mode: diff_context 
           fail_level: none
 
+      - name: Verify Plugin ESLint Config
+        if: steps.changed-files.outputs.any_changed == 'true'
+        run: |
+          sample_plugin="$(git ls-files 'plugins/*/*.ts' | head -n 1)"
+          ./node_modules/.bin/eslint --print-config "$sample_plugin" \
+            | node -e "const c=JSON.parse(require('fs').readFileSync(0,'utf8')); if(c.languageOptions?.ecmaVersion!==5) throw new Error('Expected plugin ecmaVersion 5, got '+c.languageOptions?.ecmaVersion);"
+
       - name: Fail On Plugin ESLint Errors
         if: github.event_name == 'pull_request' && steps.changed-files.outputs.any_changed == 'true'
         env:
