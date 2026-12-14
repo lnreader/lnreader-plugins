@@ -3,6 +3,7 @@ import { fetchApi, fetchViaWebview } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { Filters, FilterTypes } from '@libs/filterInputs';
 import { NovelStatus } from '@libs/novelStatus';
+import { createPluginError, PluginError } from '@libs/pluginError';
 
 type ChapterGroup = {
   label: string;
@@ -16,6 +17,7 @@ type ChapterGroup = {
 
 /** `/api/reader/chapter/<slug>/` response. */
 type ReaderChapter = {
+  code?: string;
   message?: string;
   read_limit?: boolean;
   read_limit_message?: string | null;
@@ -31,6 +33,13 @@ const LANGUAGE = { 'Accept-Language': 'en-US,en;q=0.9' };
 
 /** How long to reuse a reader session (the site's cookie lasts 15 min). */
 const READER_SESSION_MS = 10 * 60 * 1000;
+
+/**
+ * What the reader API answers a client that is not the site's chapter page in
+ * a browser: the session needs a ticket only the page's script makes, and the
+ * chapter needs that session.
+ */
+const BROWSER_ONLY = ['reader_ticket_stale', 'reader_session_required'];
 
 /** How long the chapter page gets to show its text in the hidden WebView. */
 const WEBVIEW_TIMEOUT_MS = 45000;
@@ -287,9 +296,10 @@ class KDTNovels implements Plugin.PluginBase {
     });
     if (!res.ok) {
       const data: ReaderChapter = await res.json().catch(() => ({}));
-      throw Object.assign(
-        new Error(data.message || 'Request failed: ' + res.status),
-        { status: res.status },
+      throw this.readerError(
+        data,
+        res.status,
+        data.message || 'Request failed: ' + res.status,
       );
     }
     // Android's cookie jar keeps the cookie on its own; the live check's
@@ -298,6 +308,27 @@ class KDTNovels implements Plugin.PluginBase {
       /kdt_reader=[^;]+/.exec(res.headers.get('set-cookie') || '')?.[0] || '';
     this.readerSession = { cookie, renewAt: now + READER_SESSION_MS };
     return cookie;
+  }
+
+  /**
+   * The error for a refused reader API call. When the API wants the site's
+   * own page in a browser, only fetchViaWebview can read the chapter, so the
+   * error says so (as a challenge: it is the site's gate, not a plugin fault).
+   */
+  private readerError(
+    data: ReaderChapter,
+    status: number,
+    message: string,
+  ): Error {
+    if (data.code && BROWSER_ONLY.includes(data.code)) {
+      return createPluginError(PluginError.Captcha, {
+        status,
+        message:
+          'KDT Novels gives chapter text only to its own page in a browser. ' +
+          'Update LNReader to a version that reads pages in its WebView.',
+      });
+    }
+    return Object.assign(new Error(message), { status });
   }
 
   /**
@@ -363,11 +394,10 @@ class KDTNovels implements Plugin.PluginBase {
     const data: ReaderChapter = await res.json().catch(() => ({}));
     if (!res.ok) {
       this.readerSession = undefined; // a fresh session for the next try
-      throw Object.assign(
-        new Error(
-          data.message || 'The chapter could not be loaded. Please try again.',
-        ),
-        { status: res.status },
+      throw this.readerError(
+        data,
+        res.status,
+        data.message || 'The chapter could not be loaded. Please try again.',
       );
     }
     if (data.read_limit) {
