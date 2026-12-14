@@ -1,5 +1,5 @@
 import { CheerioAPI, load as parseHTML } from 'cheerio';
-import { fetchApi } from '@libs/fetch';
+import { fetchApi, fetchViaWebview } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { Filters, FilterTypes } from '@libs/filterInputs';
 import { NovelStatus } from '@libs/novelStatus';
@@ -32,6 +32,23 @@ const LANGUAGE = { 'Accept-Language': 'en-US,en;q=0.9' };
 /** How long to reuse a reader session (the site's cookie lasts 15 min). */
 const READER_SESSION_MS = 10 * 60 * 1000;
 
+/** How long the chapter page gets to show its text in the hidden WebView. */
+const WEBVIEW_TIMEOUT_MS = 45000;
+
+/**
+ * Where the chapter page shows its text; the first is the current layout.
+ * The box is there, blurred, behind the site's "How would you like to read?"
+ * question, so nothing has to be chosen for it.
+ */
+const CHAPTER_BOX = 'article.reader-content, .text-content';
+
+const LOCKED = /This chapter is locked[^.]*\.?/i;
+
+// Zero-width and direction marks, and the tag and variation-selector
+// characters (U+E0000-U+E01EF) the site may put after every word as a marker.
+const INVISIBLE =
+  /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]|\uDB40[\uDC00-\uDDEF]/g;
+
 /**
  * KDT Novels replaced its LightNovelWP WordPress theme with its own Next.js
  * site, so it no longer fits the lightnovelwp multisrc template.
@@ -41,12 +58,16 @@ const READER_SESSION_MS = 10 * 60 * 1000;
  * - Novel page:     `/series/<slug>/`. The HTML only lists the chapters of
  *                   the expanded volume; every volume's chapters are in the
  *                   embedded React Server Components payload.
- * - Chapter text:   the chapter page (`/<chapter-slug>/`) no longer holds
- *                   it. Its script opens a reader session
+ * - Chapter text:   the chapter page (`/<chapter-slug>/`) does not hold it
+ *                   in its HTML. Its script opens a reader session
  *                   (`POST /api/reader/session/`) and then loads
  *                   `/api/reader/chapter/<chapter-slug>/`, JSON with
  *                   `content_html` (null for locked chapters) or
- *                   `read_limit`. The plugin makes the same two calls.
+ *                   `read_limit`, and shows it in `article.reader-content`.
+ *                   That API now refuses anything but the page itself in a
+ *                   browser ("Reload this page and try again"), so where the
+ *                   app has `fetchViaWebview` the page is read in its hidden
+ *                   WebView. Otherwise the plugin makes the same two calls.
  *
  * parseChapter flow (every request sends `Accept-Language: en-US,en;q=0.9`,
  * because the default `*` plus `Sec-Fetch-Mode: cors` gets a Cloudflare 403):
@@ -54,6 +75,9 @@ const READER_SESSION_MS = 10 * 60 * 1000;
  *   parseChapter(path)
  *     |
  *     v
+ *   fetchViaWebview? --yes--> chapter page shows its text? --yes--> clean it
+ *     | no                      | no: locked -> throw; else fall through
+ *     v                         v
  *   session cached < 10 min? --yes--------------------+
  *     | no                                            |
  *     v                                               |
@@ -71,7 +95,7 @@ const READER_SESSION_MS = 10 * 60 * 1000;
 class KDTNovels implements Plugin.PluginBase {
   id = 'kdtnovels';
   name = 'KDT Novels';
-  version = '2.0.2';
+  version = '2.1.0';
   icon = 'src/en/kdtnovels/icon.png';
   site = 'https://kdtnovels.net/';
 
@@ -103,9 +127,15 @@ class KDTNovels implements Plugin.PluginBase {
     const novels: Plugin.NovelItem[] = [];
     $('a.group[href^="/series/"]').each((_, el) => {
       const card = $(el);
-      const title = card.find('h3');
+      const heading = card.find('h3');
+      // A card the site streams in later has no h3 yet, only the cover.
+      const name =
+        heading.attr('title') ||
+        heading.text().trim() ||
+        card.find('img').attr('alt')?.trim();
+      if (!name) return;
       novels.push({
-        name: title.attr('title') || title.text().trim(),
+        name,
         path: card.attr('href')!.slice(1),
         cover: this.absolute(card.find('img').attr('src')),
       });
@@ -270,9 +300,57 @@ class KDTNovels implements Plugin.PluginBase {
     return cookie;
   }
 
+  /**
+   * The chapter as the site's own page shows it, read in the app's hidden
+   * WebView, or undefined when there is no WebView or it showed no text.
+   */
+  private async chapterFromPage(
+    chapterUrl: string,
+  ): Promise<string | undefined> {
+    if (typeof fetchViaWebview !== 'function') return undefined;
+    const res = await fetchViaWebview(chapterUrl, {
+      waitForSelector: CHAPTER_BOX.split(', ')
+        .map(box => box + ' p')
+        .join(', '),
+      timeoutMs: WEBVIEW_TIMEOUT_MS,
+      settleMs: 500,
+    });
+    if (!res.html) return undefined;
+    const $ = parseHTML(res.html);
+    const box = $(CHAPTER_BOX).first();
+    if (box.length) {
+      // Illustrations are placeholders the page fills in itself.
+      box.find('.kdt-ilus[data-ilus]').each((_, el) => {
+        const node = $(el);
+        const src = node.attr('data-ilus') || '';
+        if (!/^\/[^/]/.test(src) && !/^https:\/\//i.test(src)) return;
+        const img = $('<img>');
+        img.attr('src', new URL(src, this.site).href);
+        img.attr('alt', node.attr('aria-label') || 'Illustration');
+        node.replaceWith(img);
+      });
+      box.find('button, svg, form, input, select, textarea, iframe').remove();
+      const html = this.cleanChapter(box.html() || '');
+      const text = parseHTML(html).root().text().replace(/\s+/g, ' ');
+      if (text.trim().length >= 20 || /<img\b/.test(html)) return html;
+    }
+    $('script, style, noscript, template').remove();
+    const locked = LOCKED.exec($('body').text().replace(/\s+/g, ' '));
+    if (locked) {
+      throw new Error(
+        'KDT Novels says: "' +
+          locked[0].trim() +
+          '" Unlock it on KDT Novels to read it.',
+      );
+    }
+    return undefined;
+  }
+
   async parseChapter(chapterPath: string): Promise<string> {
     const slug = chapterPath.replace(/^\/+|\/+$/g, '');
     const chapterUrl = this.site + slug + '/';
+    const fromPage = await this.chapterFromPage(chapterUrl);
+    if (fromPage) return fromPage;
     const cookie = await this.openReaderSession(chapterUrl);
     const headers = {
       ...this.readerHeaders(chapterUrl),
@@ -305,9 +383,17 @@ class KDTNovels implements Plugin.PluginBase {
       );
     }
 
-    const $ = parseHTML(data.content_html, null, false);
+    return this.cleanChapter(data.content_html);
+  }
+
+  /**
+   * Chapter HTML the app can show as is: no scripts, event handlers, script
+   * URLs or the site's invisible marker characters.
+   */
+  private cleanChapter(html: string): string {
+    const $ = parseHTML(html, null, false);
     const content = $.root();
-    content.find('script, style, noscript').remove();
+    content.find('script, style, noscript, template').remove();
 
     // The app renders this HTML as is, so drop event handlers and URLs that
     // would run script.
@@ -331,7 +417,14 @@ class KDTNovels implements Plugin.PluginBase {
         }
       }
     });
-    return content.html() || '';
+    content
+      .find('*')
+      .addBack()
+      .contents()
+      .each((_, node) => {
+        if (node.type === 'text') node.data = node.data.replace(INVISIBLE, '');
+      });
+    return (content.html() || '').trim();
   }
 
   async searchNovels(
