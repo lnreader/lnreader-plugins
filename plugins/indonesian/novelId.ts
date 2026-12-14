@@ -1,16 +1,36 @@
 import { fetchApi } from '@libs/fetch';
+import { sanitizeContent } from '@libs/sanitize';
 import { Plugin } from '@/types/plugin';
 import { load as loadCheerio } from 'cheerio';
 import { NovelStatus } from '@libs/novelStatus';
+import { Filters, FilterTypes } from '@libs/filterInputs';
+import {
+  PluginError,
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  type PluginErrorCode,
+} from '@libs/pluginError';
 
 const SITE = 'https://novelid.org';
 
 class NovelIdPlugin implements Plugin.PagePlugin {
   id = 'novelId';
   name = 'NovelID';
-  icon = 'src/id/novelId/icon.png';
+  icon = 'src/id/novelId/icon.png?v=4';
   site = SITE;
-  version = '1.0.2';
+  version = '1.0.7';
+
+  private async fetchHtml(
+    url: string,
+    options?: { search?: boolean; notFoundCode?: PluginErrorCode },
+  ): Promise<string> {
+    const response = await fetchApi(url);
+    const html = await response.text();
+    assertNoChallenge(html, url, response.url);
+    checkResponse(response, options);
+    return html;
+  }
 
   private absolutePath(href: string | undefined): string | undefined {
     if (!href) return undefined;
@@ -40,7 +60,7 @@ class NovelIdPlugin implements Plugin.PagePlugin {
       if (!slug || seen.has(slug)) return;
 
       const card = anchor.closest(
-        '.novel-item, .book-item, .search-item, .detail-item, .fiction-item, li, article',
+        '.top-content-item, .genre-item-box, .novel-item, .book-item, .search-item, .detail-item, .fiction-item, li, article',
       );
       const scope = card.length ? card : anchor;
       const image = scope.find('img').first();
@@ -53,10 +73,13 @@ class NovelIdPlugin implements Plugin.PagePlugin {
       const name =
         anchor.attr('title')?.trim() ||
         scope
-          .find('.novel-title, .book-title, .title, h3, h4')
+          .find(
+            '.content-title, .genre-item-title, .like-item-title, .novel-title, .book-title, .title, h3, h4',
+          )
           .first()
           .text()
           .trim() ||
+        image.attr('alt')?.trim() ||
         anchor.text().trim();
 
       if (!name) return;
@@ -71,12 +94,19 @@ class NovelIdPlugin implements Plugin.PagePlugin {
     return novels;
   }
 
-  async popularNovels(pageNo: number): Promise<Plugin.NovelItem[]> {
+  async popularNovels(
+    pageNo: number,
+    {
+      filters,
+      showLatestNovels,
+    }: Plugin.PopularNovelsOptions<typeof this.filters>,
+  ): Promise<Plugin.NovelItem[]> {
     const page = Math.max(1, pageNo || 1);
-    const url = page === 1 ? `${this.site}/` : `${this.site}/?page=${page}`;
-    const response = await fetchApi(url);
-    const $ = loadCheerio(await response.text());
-    return this.parseNovelCards($);
+    const genre = showLatestNovels ? 'terbaru' : filters?.genre?.value || '';
+    const base = genre ? `${this.site}/genre/${genre}/` : `${this.site}/genre/`;
+    const url = page === 1 ? base : `${base}${genre ? '' : '/'}page/${page}/`;
+    const html = await this.fetchHtml(url);
+    return this.parseNovelCards(loadCheerio(html));
   }
 
   async searchNovels(
@@ -85,10 +115,12 @@ class NovelIdPlugin implements Plugin.PagePlugin {
   ): Promise<Plugin.NovelItem[]> {
     const page = Math.max(1, pageNo || 1);
     const query = `s=${encodeURIComponent(searchTerm)}`;
-    const url = `${this.site}/?${query}${page > 1 ? `&page=${page}` : ''}`;
-    const response = await fetchApi(url);
-    const $ = loadCheerio(await response.text());
-    return this.parseNovelCards($);
+    const url =
+      page === 1
+        ? `${this.site}/?${query}`
+        : `${this.site}/page/${page}/?${query}`;
+    const html = await this.fetchHtml(url, { search: true });
+    return this.parseNovelCards(loadCheerio(html));
   }
 
   private async parseChapterListPage(
@@ -97,8 +129,8 @@ class NovelIdPlugin implements Plugin.PagePlugin {
   ): Promise<Plugin.ChapterItem[]> {
     const url = new URL(novelPath, this.site);
     url.searchParams.set('page', page);
-    const response = await fetchApi(url.href);
-    const $ = loadCheerio(await response.text());
+    const html = await this.fetchHtml(url.href);
+    const $ = loadCheerio(html);
     const chapters: Plugin.ChapterItem[] = [];
 
     $('.episodes-info-a-item').each((_, element) => {
@@ -115,7 +147,6 @@ class NovelIdPlugin implements Plugin.PagePlugin {
         chapterNumber: Number.isFinite(chapterNumber)
           ? chapterNumber
           : undefined,
-        releaseTime: '',
       });
     });
 
@@ -126,13 +157,14 @@ class NovelIdPlugin implements Plugin.PagePlugin {
     novelPath: string,
   ): Promise<Plugin.SourceNovel & { totalPages: number }> {
     const path = this.absolutePath(novelPath) ?? novelPath;
-    const response = await fetchApi(new URL(path, this.site).href);
-    const $ = loadCheerio(await response.text());
+    const html = await this.fetchHtml(new URL(path, this.site).href, {
+      notFoundCode: PluginError.NovelNotFound,
+    });
+    const $ = loadCheerio(html);
 
     const name = $('.detail-title').first().text().trim() || 'Untitled';
     const coverStyle = $('.detail-top').attr('style') ?? '';
-    // Match up to the last ")" so cover filenames containing "(...)" survive;
-    // a lazy match stops inside the name and resolves to the site root.
+    // Greedy up to the last ")" so cover filenames containing "(...)" survive.
     const coverMatch = coverStyle.match(/url\(([\s\S]*)\)/i);
     const coverFromImage =
       $('.detail-top img').first().attr('data-src') ||
@@ -202,21 +234,52 @@ class NovelIdPlugin implements Plugin.PagePlugin {
 
   async parseChapter(chapterPath: string): Promise<string> {
     const path = this.absolutePath(chapterPath) ?? chapterPath;
-    const response = await fetchApi(new URL(path, this.site).href);
-    const $ = loadCheerio(await response.text());
+    const url = new URL(path, this.site).href;
+    const html = await this.fetchHtml(url, {
+      notFoundCode: PluginError.ChapterNotFound,
+    });
+    const $ = loadCheerio(html);
     const content = $('.watch-chapter-detail').first();
 
     if (!content.length) {
-      throw new Error(
-        'NovelID: isi chapter tidak ditemukan (.watch-chapter-detail).',
-      );
+      throw createPluginError(PluginError.EmptyContent, { url });
     }
 
-    content.find('script, style, iframe, .adsbygoogle, ins').remove();
-    return content.html()?.trim() ?? '';
+    const chapterText = sanitizeContent($, content, {
+      baseUrl: url,
+      remove: '.adsbygoogle',
+    });
+    if (!chapterText) {
+      throw createPluginError(PluginError.EmptyContent, { url });
+    }
+    return chapterText;
   }
 
   resolveUrl = (path: string): string => new URL(path, this.site).href;
+
+  filters = {
+    genre: {
+      label: 'Genre / Kategori',
+      value: '',
+      type: FilterTypes.Picker,
+      options: [
+        { label: 'Semua', value: '' },
+        { label: 'Terbaru', value: 'terbaru' },
+        { label: 'Tamat', value: 'tamat' },
+        { label: 'Novel Translate', value: 'novel-translate' },
+        { label: 'Aksi', value: 'aksi' },
+        { label: 'Fantasi', value: 'fantasi' },
+        { label: 'Horror', value: 'horror' },
+        { label: 'Komedi', value: 'komedi' },
+        { label: 'Komik', value: 'komik' },
+        { label: 'Motivasi', value: 'motivasi' },
+        { label: 'Novel Anak', value: 'novel-anak' },
+        { label: 'Religi', value: 'religi' },
+        { label: 'Romantis', value: 'romantis' },
+        { label: 'Sastra', value: 'sastra' },
+      ],
+    },
+  } satisfies Filters;
 }
 
 export default new NovelIdPlugin();
