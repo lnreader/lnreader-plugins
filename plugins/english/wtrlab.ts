@@ -16,7 +16,6 @@ import {
 const CHAPTER_FETCH_GAP_MS = 1000;
 const SESSION_NOTE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_RATE_LIMIT_WAIT_MS = 60 * 1000;
-const MAX_RATE_LIMIT_WAIT_MS = 5 * 60 * 1000;
 const CHALLENGE_COOLDOWN_MS = 15 * 1000;
 
 function decodeReveal(b64: string): string {
@@ -62,6 +61,23 @@ function resolveTokens(
       return match;
     },
   );
+}
+
+/**
+ * Milliseconds to wait per a Retry-After header, which is either a number of
+ * seconds or an HTTP date. Missing, past or unparseable values give the
+ * default. The server's own delay is never shortened.
+ */
+function retryAfterMs(header: string | null): number {
+  const value = (header || '').trim();
+  if (/^\d+$/.test(value)) {
+    const seconds = Number(value);
+    if (seconds > 0) return seconds * 1000;
+  } else if (value) {
+    const waitMs = Date.parse(value) - Date.now();
+    if (waitMs > 0) return waitMs;
+  }
+  return DEFAULT_RATE_LIMIT_WAIT_MS;
 }
 
 class WTRLAB implements Plugin.PluginBase {
@@ -125,7 +141,8 @@ class WTRLAB implements Plugin.PluginBase {
   blockedUntil = 0;
   blockedError: ReturnType<typeof createPluginError> | null = null;
 
-  lastChapterFetchAt = 0;
+  /** Earliest time the next chapter load may start. */
+  nextChapterFetchAt = 0;
 
   sleep(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
@@ -133,9 +150,12 @@ class WTRLAB implements Plugin.PluginBase {
 
   /** Space chapter loads at least CHAPTER_FETCH_GAP_MS apart. */
   async paceChapterFetch(): Promise<void> {
-    const waitMs = this.lastChapterFetchAt + CHAPTER_FETCH_GAP_MS - Date.now();
+    // Reserve the slot before waiting so overlapping calls queue up one gap
+    // apart instead of all waking at the same moment.
+    const startAt = Math.max(Date.now(), this.nextChapterFetchAt);
+    this.nextChapterFetchAt = startAt + CHAPTER_FETCH_GAP_MS;
+    const waitMs = startAt - Date.now();
     if (waitMs > 0) await this.sleep(waitMs);
-    this.lastChapterFetchAt = Date.now();
   }
 
   /**
@@ -183,11 +203,7 @@ class WTRLAB implements Plugin.PluginBase {
       );
     }
     if (res.status === 429) {
-      const seconds = Number(res.headers.get('retry-after'));
-      const waitMs = Math.min(
-        seconds > 0 ? seconds * 1000 : DEFAULT_RATE_LIMIT_WAIT_MS,
-        MAX_RATE_LIMIT_WAIT_MS,
-      );
+      const waitMs = retryAfterMs(res.headers.get('retry-after'));
       throw this.block(
         createPluginError(PluginError.RateLimited, {
           status: 429,
@@ -325,6 +341,7 @@ class WTRLAB implements Plugin.PluginBase {
     )}&callbackURL=/`;
 
     try {
+      this.assertNotCoolingDown();
       const res = await fetchApi(verifyUrl, {
         headers: {
           'Accept': 'application/json,text/html,*/*',
@@ -335,6 +352,8 @@ class WTRLAB implements Plugin.PluginBase {
       const landedOn = (res.url || '').replace(this.site, '/') || 'unknown';
       return `Sign-in: redeem token HTTP ${res.status}, ended at ${landedOn}`;
     } catch (e) {
+      // A block applies to the chapter request too, so do not hide it in a note.
+      if (this.isBlockError(e)) throw e;
       return `Sign-in failed: ${String(e)}`;
     }
   }
@@ -922,6 +941,7 @@ class WTRLAB implements Plugin.PluginBase {
   async parseChapter(chapterPath: string): Promise<string> {
     this.assertNotCoolingDown();
     await this.paceChapterFetch();
+    this.assertNotCoolingDown();
     const url = this.site + chapterPath;
     let rawId: number | null = null;
     let chapterNo: number | null = null;
@@ -967,6 +987,8 @@ class WTRLAB implements Plugin.PluginBase {
     if (signInNote) attemptLog.push(signInNote);
 
     for (const type of translationTypes) {
+      // Calls that were already waiting when a block landed stop here.
+      this.assertNotCoolingDown();
       const apiResponse = await fetchApi(`${this.site}api/reader/get`, {
         method: 'POST',
         headers: {
@@ -1151,7 +1173,7 @@ class WTRLAB implements Plugin.PluginBase {
         ? chapterContent.split('\n')
         : [];
 
-    const headerLength = htmlString.length;
+    let hasBody = false;
     for (let text of paragraphs) {
       if (typeof text !== 'string') continue;
       text = resolveTokens(text, true);
@@ -1172,11 +1194,14 @@ class WTRLAB implements Plugin.PluginBase {
               paragraphHtml += `<img src="${escapeAttr(
                 resolveImageUrl(nextImg),
               )}" />`;
+              hasBody = true;
             } else {
               paragraphHtml += '[image]';
+              hasBody = true;
             }
           } else if (part) {
             paragraphHtml += part;
+            if (part.replace(/<[^>]*>/g, '').trim()) hasBody = true;
           }
         }
         if (paragraphHtml.trim()) {
@@ -1184,6 +1209,7 @@ class WTRLAB implements Plugin.PluginBase {
         }
       } else {
         htmlString += `<p>${text}</p>`;
+        if (text.replace(/<[^>]*>/g, '').trim()) hasBody = true;
       }
     }
 
@@ -1193,12 +1219,14 @@ class WTRLAB implements Plugin.PluginBase {
         htmlString += `<p><img src="${escapeAttr(
           resolveImageUrl(remainingImg),
         )}" /></p>`;
+        hasBody = true;
       }
     }
 
-    // A reply with a title but no text or images is not a chapter. Saving it
-    // makes a blocked or throttled download look finished.
-    if (htmlString.length === headerLength) {
+    // A reply with a title but no readable text or images is not a chapter.
+    // Saving it makes a blocked or throttled download look finished. Blank
+    // lines still become <p></p>, so check the text, not the markup.
+    if (!hasBody) {
       throw createPluginError(PluginError.EmptyContent, {
         url,
         message: `${PluginError.EmptyContent} Try again later or open the chapter in WebView.`,

@@ -57,7 +57,16 @@ function encrypt(lines, key) {
 
 async function loadPlugin() {
   const result = await esbuild.build({
-    entryPoints: [path.join(REPO_ROOT, 'plugins/english/wtrlab.ts')],
+    // The plugin's settings live in a storage singleton inside the bundle, so
+    // export it too for tests that need to set them.
+    stdin: {
+      contents: `import plugin from './plugins/english/wtrlab';
+import { storage } from '@libs/storage';
+export default plugin;
+export { storage };`,
+      resolveDir: REPO_ROOT,
+      loader: 'ts',
+    },
     bundle: true,
     platform: 'node',
     format: 'cjs',
@@ -75,8 +84,7 @@ async function loadPlugin() {
   );
   await fs.writeFile(tmpFile, result.outputFiles[0].text, 'utf8');
   try {
-    const mod = require(tmpFile);
-    return mod.default ?? mod;
+    return require(tmpFile);
   } finally {
     delete require.cache[require.resolve(tmpFile)];
     await fs.unlink(tmpFile).catch(() => undefined);
@@ -91,6 +99,7 @@ const inline = body => ({
 
 describe('WTR-LAB chapter loading', () => {
   let plugin;
+  let storage;
   let calls;
   let handler;
   let originalFetch;
@@ -112,7 +121,7 @@ describe('WTR-LAB chapter loading', () => {
       calls.push(String(url));
       return handler(String(url), init);
     };
-    plugin = await loadPlugin();
+    ({ default: plugin, storage } = await loadPlugin());
     plugin.sleep = async () => undefined;
   });
 
@@ -156,6 +165,92 @@ describe('WTR-LAB chapter loading', () => {
     plugin.blockedUntil = Date.now() - 1;
     handler = () => json(inline(['Back again.']));
     assert.match(await plugin.parseChapter(CHAPTER_PATH_2), /Back again/);
+  });
+
+  it('reads Retry-After as an HTTP date and keeps a long delay uncapped', async () => {
+    const date = new Date(Date.now() + 120_000).toUTCString();
+    handler = () =>
+      mockResponse({ status: 429, headers: { 'retry-after': date } });
+    await assert.rejects(
+      () => plugin.parseChapter(CHAPTER_PATH),
+      err => /\b1(19|20)s\b/.test(err.message),
+    );
+
+    plugin.blockedError = null;
+    handler = () =>
+      mockResponse({ status: 429, headers: { 'retry-after': '3600' } });
+    await assert.rejects(
+      () => plugin.parseChapter(CHAPTER_PATH),
+      err => /\b3600s\b/.test(err.message),
+    );
+  });
+
+  it('falls back to 60s when Retry-After is missing or invalid', async () => {
+    for (const headers of [{}, { 'retry-after': 'soon' }]) {
+      plugin.blockedError = null;
+      handler = () => mockResponse({ status: 429, headers });
+      await assert.rejects(
+        () => plugin.parseChapter(CHAPTER_PATH),
+        err => /\b60s\b/.test(err.message),
+      );
+    }
+  });
+
+  it('does not send the reader request when sign-in is blocked', async () => {
+    storage.set('signInUrl', 'https://wtr-lab.com/x?token=abcdefghijklmnop');
+    handler = url =>
+      url.includes('/api/auth/magic-link/verify')
+        ? mockResponse({ status: 429, headers: { 'retry-after': '30' } })
+        : json(inline(['Line.']));
+    await assert.rejects(
+      () => plugin.parseChapter(CHAPTER_PATH),
+      err => err.code === PLUGIN_RATE_LIMITED,
+    );
+    assert.equal(count('/api/reader/get'), 0);
+  });
+
+  it('stops a call that was waiting when a block landed', async () => {
+    handler = () => json(inline(['Line.']));
+    plugin.nextChapterFetchAt = Date.now() + 1000;
+    plugin.sleep = async () => {
+      plugin.blockedError = Object.assign(new Error('blocked'), {
+        code: PLUGIN_RATE_LIMITED,
+      });
+      plugin.blockedUntil = Date.now() + 60_000;
+    };
+    await assert.rejects(
+      () => plugin.parseChapter(CHAPTER_PATH),
+      err => err.code === PLUGIN_RATE_LIMITED,
+    );
+    assert.equal(calls.length, 0);
+  });
+
+  it('reserves a start slot per overlapping call', async () => {
+    const waits = [];
+    plugin.sleep = async ms => {
+      waits.push(ms);
+    };
+    await Promise.all([
+      plugin.paceChapterFetch(),
+      plugin.paceChapterFetch(),
+      plugin.paceChapterFetch(),
+    ]);
+    assert.equal(waits.length, 2);
+    assert.ok(waits[0] > 900 && waits[0] <= 1000);
+    assert.ok(waits[1] > 1900 && waits[1] <= 2000);
+  });
+
+  it('rejects chapters whose text is blank, not just missing', async () => {
+    for (const body of ['', ['', '   ', '<br>']]) {
+      handler = url =>
+        url.includes('/api/reader/get')
+          ? json(inline(body))
+          : json({}, { status: 404 });
+      await assert.rejects(
+        () => plugin.parseChapter(CHAPTER_PATH),
+        err => err.code === PLUGIN_EMPTY,
+      );
+    }
   });
 
   it('reports a challenge once and does not retry the next chapter at once', async () => {
@@ -230,7 +325,7 @@ describe('WTR-LAB chapter loading', () => {
     plugin.sleep = async ms => {
       waits.push(ms);
     };
-    plugin.lastChapterFetchAt = Date.now();
+    plugin.nextChapterFetchAt = Date.now() + 1000;
     handler = () => json(inline(['Line.']));
     await plugin.parseChapter(CHAPTER_PATH);
     assert.equal(waits.length, 1);
