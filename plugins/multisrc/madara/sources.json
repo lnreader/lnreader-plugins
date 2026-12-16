@@ -218,16 +218,6 @@
     }
   },
   {
-    "id": "kiniga",
-    "sourceSite": "https://kiniga.com/",
-    "sourceName": "Kiniga",
-    "options": {
-      "lang": "Portuguese",
-      "down": true,
-      "downSince": 1768289212949
-    }
-  },
-  {
     "id": "panchotranslations",
     "sourceSite": "https://panchotranslations.com/",
     "sourceName": "Pancho Translations",
