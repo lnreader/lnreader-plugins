@@ -395,7 +395,7 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
       filters,
     }: Plugin.PopularNovelsOptions<typeof this.filters>,
   ): Promise<Plugin.NovelItem[]> {
-    const sort = showLatestNovels ? 'updated' : (filters?.sort?.value ?? '');
+    const sort = showLatestNovels ? 'updated' : filters?.sort?.value ?? '';
     const query = ['page=' + pageNo];
     if (sort) {
       const [by, order] = sort.split(':');
