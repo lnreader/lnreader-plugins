@@ -4,6 +4,19 @@ import { FilterTypes, Filters } from '@libs/filterInputs';
 import { CheerioAPI, load as parseHTML } from 'cheerio';
 import { gcm } from '@libs/aes';
 import { storage } from '@libs/storage';
+import {
+  PluginError,
+  createPluginError,
+  httpError,
+  isPluginError,
+} from '@libs/pluginError';
+
+// wtr-lab rate-limits by IP, so every request counts. Keep chapter loads
+// spaced out and cheap, and stop sending requests once the site says no.
+const CHAPTER_FETCH_GAP_MS = 1000;
+const SESSION_NOTE_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_RATE_LIMIT_WAIT_MS = 60 * 1000;
+const CHALLENGE_COOLDOWN_MS = 15 * 1000;
 
 function decodeReveal(b64: string): string {
   try {
@@ -50,11 +63,28 @@ function resolveTokens(
   );
 }
 
+/**
+ * Milliseconds to wait per a Retry-After header, which is either a number of
+ * seconds or an HTTP date. Missing, past or unparseable values give the
+ * default. The server's own delay is never shortened.
+ */
+function retryAfterMs(header: string | null): number {
+  const value = (header || '').trim();
+  if (/^\d+$/.test(value)) {
+    const seconds = Number(value);
+    if (seconds > 0) return seconds * 1000;
+  } else if (value) {
+    const waitMs = Date.parse(value) - Date.now();
+    if (waitMs > 0) return waitMs;
+  }
+  return DEFAULT_RATE_LIMIT_WAIT_MS;
+}
+
 class WTRLAB implements Plugin.PluginBase {
   id = 'WTRLAB';
   name = 'WTR-LAB';
   site = 'https://wtr-lab.com/';
-  version = '1.2.6';
+  version = '1.2.7';
   icon = 'src/en/wtrlab/icon.png';
   sourceLang = 'en/';
   baggage = '';
@@ -107,25 +137,99 @@ class WTRLAB implements Plugin.PluginBase {
     return (storage.get<string>('sessionCookie') || '').trim();
   }
 
+  /** When the site last turned us away, and the error to replay until then. */
+  blockedUntil = 0;
+  blockedError: ReturnType<typeof createPluginError> | null = null;
+
+  /** Earliest time the next chapter load may start. */
+  nextChapterFetchAt = 0;
+
+  sleep(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  /** Space chapter loads at least CHAPTER_FETCH_GAP_MS apart. */
+  async paceChapterFetch(): Promise<void> {
+    // Reserve the slot before waiting so overlapping calls queue up one gap
+    // apart instead of all waking at the same moment.
+    const startAt = Math.max(Date.now(), this.nextChapterFetchAt);
+    this.nextChapterFetchAt = startAt + CHAPTER_FETCH_GAP_MS;
+    const waitMs = startAt - Date.now();
+    if (waitMs > 0) await this.sleep(waitMs);
+  }
+
   /**
-   * Throw a WebView hint when Cloudflare answered with its managed challenge.
+   * Replay the last block instead of sending another request while it lasts.
+   * The app starts the next queued download right after a failure, so without
+   * this a rate limit or challenge is hit once per remaining chapter.
+   */
+  assertNotCoolingDown(): void {
+    if (this.blockedError && Date.now() < this.blockedUntil) {
+      throw this.blockedError;
+    }
+    this.blockedError = null;
+  }
+
+  private block(
+    error: ReturnType<typeof createPluginError>,
+    waitMs: number,
+  ): ReturnType<typeof createPluginError> {
+    this.blockedError = error;
+    this.blockedUntil = Date.now() + waitMs;
+    return error;
+  }
+
+  /**
+   * Throw when the site refused the request instead of answering it.
    *
-   * The whole site sits behind a challenge that answers with a
-   * "Just a moment..." page, marked `cf-mitigated: challenge`, until it is
-   * solved in WebView. Parsing that page as wtr-lab markup used to surface as
-   * "Could not find __NEXT_DATA__" or a JSON syntax error, which hid the
-   * actual fix from the user. The header is the only rule used, so a plain
-   * 403/503 from the origin is not mistaken for a challenge.
+   * - A Cloudflare challenge is marked `cf-mitigated: challenge` and needs
+   *   WebView to solve. Parsing it as wtr-lab markup used to surface as
+   *   "Could not find __NEXT_DATA__" or a JSON syntax error.
+   * - 429 means slow down. Retry-After is honored, and requests stop until it
+   *   passes.
+   * - A 403/503 that is not JSON is Cloudflare's own block page. A JSON 403
+   *   comes from the origin (login required and the like) and is left to the
+   *   caller.
    */
   assertNotChallenged(res: Response): void {
     if (res.headers.get('cf-mitigated') === 'challenge') {
-      throw Object.assign(
-        new Error(
-          `Cloudflare protection detected (HTTP ${res.status}). Please open the plugin in WebView to solve the challenge, then try again.`,
-        ),
-        { status: res.status },
+      throw this.block(
+        createPluginError(PluginError.Cloudflare, {
+          status: res.status,
+          url: res.url || undefined,
+          message: `Cloudflare protection detected (HTTP ${res.status}). Please open the plugin in WebView to solve the challenge, then try again.`,
+        }),
+        CHALLENGE_COOLDOWN_MS,
       );
     }
+    if (res.status === 429) {
+      const waitMs = retryAfterMs(res.headers.get('retry-after'));
+      throw this.block(
+        createPluginError(PluginError.RateLimited, {
+          status: 429,
+          url: res.url || undefined,
+          message: `${PluginError.RateLimited} Wait about ${Math.ceil(waitMs / 1000)}s before retrying.`,
+        }),
+        waitMs,
+      );
+    }
+    const isJson = (res.headers.get('content-type') || '').includes('json');
+    if ((res.status === 403 || res.status === 503) && !isJson) {
+      throw this.block(
+        httpError(res.status, undefined, res.url || undefined),
+        CHALLENGE_COOLDOWN_MS,
+      );
+    }
+  }
+
+  /** True for the errors that mean the site is refusing us, not that a page is odd. */
+  isBlockError(error: unknown): boolean {
+    return (
+      isPluginError(error) &&
+      (error.code === PluginError.Cloudflare ||
+        error.code === PluginError.Captcha ||
+        error.code === PluginError.RateLimited)
+    );
   }
 
   /**
@@ -134,6 +238,7 @@ class WTRLAB implements Plugin.PluginBase {
    * error naming the status and URL.
    */
   async fetchSite(url: string, init?: FetchInit): Promise<Response> {
+    this.assertNotCoolingDown();
     const res = await fetchApi(url, init);
     this.assertNotChallenged(res);
     if (!res.ok) {
@@ -177,6 +282,7 @@ class WTRLAB implements Plugin.PluginBase {
       !!siteHost &&
       (targetHost === siteHost || targetHost.endsWith('.' + siteHost));
 
+    this.assertNotCoolingDown();
     const res = await fetchApi(url, {
       headers: {
         'Accept': 'application/json',
@@ -235,6 +341,7 @@ class WTRLAB implements Plugin.PluginBase {
     )}&callbackURL=/`;
 
     try {
+      this.assertNotCoolingDown();
       const res = await fetchApi(verifyUrl, {
         headers: {
           'Accept': 'application/json,text/html,*/*',
@@ -245,6 +352,8 @@ class WTRLAB implements Plugin.PluginBase {
       const landedOn = (res.url || '').replace(this.site, '/') || 'unknown';
       return `Sign-in: redeem token HTTP ${res.status}, ended at ${landedOn}`;
     } catch (e) {
+      // A block applies to the chapter request too, so do not hide it in a note.
+      if (this.isBlockError(e)) throw e;
       return `Sign-in failed: ${String(e)}`;
     }
   }
@@ -254,7 +363,25 @@ class WTRLAB implements Plugin.PluginBase {
    * session actually survived into the plugin's requests.
    */
   async checkSession(): Promise<string> {
+    // The answer is the same for every chapter of a reading session, so ask
+    // once in a while instead of before each chapter.
+    const cached = this.sessionNote;
+    if (cached && Date.now() - cached.at < SESSION_NOTE_TTL_MS) {
+      return cached.note;
+    }
+    const note = await this.fetchSessionNote();
+    // A failed check says nothing about the session, so ask again next time.
+    if (!note.startsWith('session check failed')) {
+      this.sessionNote = { note, at: Date.now() };
+    }
+    return note;
+  }
+
+  sessionNote: { note: string; at: number } | null = null;
+
+  async fetchSessionNote(): Promise<string> {
     try {
+      this.assertNotCoolingDown();
       const cookie = this.sessionCookie;
       const res = await fetchApi(`${this.site}api/auth/get-session`, {
         headers: {
@@ -648,7 +775,7 @@ class WTRLAB implements Plugin.PluginBase {
       try {
         chapters = await this.fetchAllChapters(rawId, slug);
       } catch (error) {
-        if (String(error).includes('Cloudflare protection')) throw error;
+        if (this.isBlockError(error)) throw error;
         console.error('Failed to fetch chapters via API:', error);
         chapters = [];
       }
@@ -725,6 +852,31 @@ class WTRLAB implements Plugin.PluginBase {
     }
   }
 
+  /**
+   * The key is baked into a build chunk and only changes with a site deploy.
+   * Finding it means loading the chapter page and then up to ~50 scripts in
+   * turn, so do that once per app run, not once per chapter. A decrypt
+   * failure with the cached key drops it (see parseChapter).
+   */
+  encKey: string | null = null;
+  encKeyPending: Promise<string> | null = null;
+
+  loadKey(url: string, page: CheerioAPI | null): Promise<string> {
+    if (this.encKey) return Promise.resolve(this.encKey);
+    if (!this.encKeyPending) {
+      this.encKeyPending = (async () => {
+        const $ =
+          page ?? parseHTML(await this.fetchSite(url).then(res => res.text()));
+        const key = await this.getKey($);
+        this.encKey = key;
+        return key;
+      })().finally(() => {
+        this.encKeyPending = null;
+      });
+    }
+    return this.encKeyPending;
+  }
+
   async getKey($: CheerioAPI): Promise<string> {
     // Fetch the novel's data in JSON format
     const searchKey = 'TextEncoder().encode("';
@@ -743,9 +895,11 @@ class WTRLAB implements Plugin.PluginBase {
     }
 
     for (const src of URLs) {
-      // A failed script just moves on to the next one; a challenge won't pass.
+      // A missing script moves on to the next one. A block stops the scan.
+      this.assertNotCoolingDown();
       const script = await fetchApi(`${this.site}${src}`);
       this.assertNotChallenged(script);
+      if (!script.ok) continue;
       const raw = await script.text();
       index = raw.indexOf(searchKey);
       if (index >= 0) {
@@ -785,6 +939,9 @@ class WTRLAB implements Plugin.PluginBase {
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
+    this.assertNotCoolingDown();
+    await this.paceChapterFetch();
+    this.assertNotCoolingDown();
     const url = this.site + chapterPath;
     let rawId: number | null = null;
     let chapterNo: number | null = null;
@@ -821,7 +978,7 @@ class WTRLAB implements Plugin.PluginBase {
     const cookie = this.sessionCookie;
 
     const attemptLog: string[] = [];
-    let parsedJson;
+    let parsedJson: (ReaderResponse & { images?: string[] }) | undefined;
     let content: ChapterContent | null = null;
     let usedType: string | null = null;
 
@@ -830,6 +987,8 @@ class WTRLAB implements Plugin.PluginBase {
     if (signInNote) attemptLog.push(signInNote);
 
     for (const type of translationTypes) {
+      // Calls that were already waiting when a block landed stop here.
+      this.assertNotCoolingDown();
       const apiResponse = await fetchApi(`${this.site}api/reader/get`, {
         method: 'POST',
         headers: {
@@ -926,7 +1085,7 @@ class WTRLAB implements Plugin.PluginBase {
       throw new Error(errorMsg);
     }
 
-    let chapterContent: any = content.body;
+    let chapterContent: string | string[] | { error: string } = content.body;
     const chapterGlossary: ChapterContent['glossary_data'] | undefined =
       content.glossary_data;
     const dictionary = chapterGlossary?.terms?.map(t => t[0]) || [];
@@ -952,14 +1111,23 @@ class WTRLAB implements Plugin.PluginBase {
       chapterContent.toString().startsWith('arr:') ||
       chapterContent.toString().startsWith('str:')
     ) {
-      if (!loadedCheerio) {
-        const body = await this.fetchSite(url).then(res => res.text());
-
-        loadedCheerio = parseHTML(body);
+      const encrypted: string = chapterContent;
+      const hadCachedKey = this.encKey !== null;
+      chapterContent = await this.decrypt(
+        encrypted,
+        await this.loadKey(url, loadedCheerio),
+      );
+      const failed = (value: unknown): value is { error: string } =>
+        Object.prototype.hasOwnProperty.call(value, 'error');
+      if (failed(chapterContent) && hadCachedKey) {
+        // A site deploy rotated the key. Find the new one once and retry.
+        this.encKey = null;
+        chapterContent = await this.decrypt(
+          encrypted,
+          await this.loadKey(url, null),
+        );
       }
-      const encKey = await this.getKey(loadedCheerio);
-      chapterContent = await this.decrypt(chapterContent, encKey);
-      if (Object.prototype.hasOwnProperty.call(chapterContent, 'error')) {
+      if (failed(chapterContent)) {
         htmlString += `<p>${chapterContent.error.toString()}</p>`;
         return htmlString;
       }
@@ -979,8 +1147,8 @@ class WTRLAB implements Plugin.PluginBase {
 
     const images: string[] = Array.isArray(content.images)
       ? content.images
-      : Array.isArray((parsedJson as any)?.images)
-        ? (parsedJson as any).images
+      : Array.isArray(parsedJson?.images)
+        ? parsedJson.images
         : [];
     let imageIndex = 0;
 
@@ -1005,6 +1173,7 @@ class WTRLAB implements Plugin.PluginBase {
         ? chapterContent.split('\n')
         : [];
 
+    let hasBody = false;
     for (let text of paragraphs) {
       if (typeof text !== 'string') continue;
       text = resolveTokens(text, true);
@@ -1025,11 +1194,14 @@ class WTRLAB implements Plugin.PluginBase {
               paragraphHtml += `<img src="${escapeAttr(
                 resolveImageUrl(nextImg),
               )}" />`;
+              hasBody = true;
             } else {
               paragraphHtml += '[image]';
+              hasBody = true;
             }
           } else if (part) {
             paragraphHtml += part;
+            if (part.replace(/<[^>]*>/g, '').trim()) hasBody = true;
           }
         }
         if (paragraphHtml.trim()) {
@@ -1037,6 +1209,7 @@ class WTRLAB implements Plugin.PluginBase {
         }
       } else {
         htmlString += `<p>${text}</p>`;
+        if (text.replace(/<[^>]*>/g, '').trim()) hasBody = true;
       }
     }
 
@@ -1046,7 +1219,18 @@ class WTRLAB implements Plugin.PluginBase {
         htmlString += `<p><img src="${escapeAttr(
           resolveImageUrl(remainingImg),
         )}" /></p>`;
+        hasBody = true;
       }
+    }
+
+    // A reply with a title but no readable text or images is not a chapter.
+    // Saving it makes a blocked or throttled download look finished. Blank
+    // lines still become <p></p>, so check the text, not the markup.
+    if (!hasBody) {
+      throw createPluginError(PluginError.EmptyContent, {
+        url,
+        message: `${PluginError.EmptyContent} Try again later or open the chapter in WebView.`,
+      });
     }
 
     return htmlString;
@@ -1104,7 +1288,7 @@ class WTRLAB implements Plugin.PluginBase {
 
         start += batchSize;
       } catch (error) {
-        if (String(error).includes('Cloudflare protection')) throw error;
+        if (this.isBlockError(error)) throw error;
         console.error(`Failed to fetch chapters ${start}-${end}:`, error);
         hasMore = false;
         break;

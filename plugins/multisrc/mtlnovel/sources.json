@@ -32,14 +32,6 @@
     }
   },
   {
-    "id": "mtlnovel-pt",
-    "sourceSite": "https://pt.mtlnovels.com/",
-    "sourceName": "MTL Novel (PT)",
-    "options": {
-      "lang": "Portuguese"
-    }
-  },
-  {
     "id": "mtlnovel-ru",
     "sourceSite": "https://ru.mtlnovels.com/",
     "sourceName": "MTL Novel (RU)",

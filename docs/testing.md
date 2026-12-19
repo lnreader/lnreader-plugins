@@ -16,6 +16,12 @@ using your plugin's own default filter values (the same values the app would sen
 npm run check:plugin -- plugins/english/yourPlugin.ts
 ```
 
+When using `pnpm`, invoke without the `--` separator:
+
+```sh
+pnpm run check:plugin plugins/english/yourPlugin.ts
+```
+
 You can check multiple plugins in one run:
 
 ```sh
