@@ -160,7 +160,7 @@ function createStorageSeedPlugin(settings) {
           );
         }
         return {
-          contents: source.replace(marker, `${marker}\n${seedLines}`),
+          contents: source.replace(marker, () => `${marker}\n${seedLines}`),
           loader: 'ts',
         };
       });

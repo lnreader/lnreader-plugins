@@ -147,4 +147,42 @@ describe('live-check-plugin --setting storage seeding', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('preserves dollar replacement sequences in setting keys and values', async () => {
+    const tmpDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'live-check-dollar-'),
+    );
+    const pluginFile = path.join(tmpDir, 'dollar.ts');
+    try {
+      await fs.writeFile(
+        pluginFile,
+        [
+          "import { storage } from '@libs/storage';",
+          'class DollarPlugin {',
+          '  read(key: string) {',
+          '    return storage.get(key);',
+          '  }',
+          '}',
+          'export default new DollarPlugin();',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const seededPlugin = await loadPluginInstance(pluginFile, {
+        token: 'abc$&123',
+        after: "x$'y",
+        before: 'a$`b',
+        literal: 'p$$q',
+        'key$&': 'val$$1',
+      });
+      assert.equal(seededPlugin.read('token'), 'abc$&123');
+      assert.equal(seededPlugin.read('after'), "x$'y");
+      assert.equal(seededPlugin.read('before'), 'a$`b');
+      assert.equal(seededPlugin.read('literal'), 'p$$q');
+      assert.equal(seededPlugin.read('key$&'), 'val$$1');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
