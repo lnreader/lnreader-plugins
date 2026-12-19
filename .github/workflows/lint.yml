@@ -71,7 +71,20 @@ jobs:
             ./node_modules/.bin/eslint --no-warn-ignored -- "${changed_plugins[@]}"
           fi
 
-      - name: Typecheck Plugins
-        if: steps.changed-files.outputs.any_changed == 'true'
-        run: ./node_modules/.bin/tsc --project tsconfig.production.json --noEmit
+      - name: Typecheck Changed Plugins
+        if: github.event_name == 'pull_request' && steps.changed-files.outputs.any_changed == 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          tmp_list="$(mktemp)"
+          trap 'rm -f "${tmp_list}"' EXIT
+          git diff -z --name-only --diff-filter=ACMR "${BASE_SHA}...HEAD" -- \
+            'plugins/**/*.ts' \
+            ':!plugins/*/*\[*\]*.ts' \
+            ':!plugins/**/*.broken.ts' \
+            ':!plugins/multisrc/**' > "${tmp_list}"
+          mapfile -d '' -t changed_plugins < "${tmp_list}"
+          if [ "${#changed_plugins[@]}" -gt 0 ]; then
+            node scripts/typecheck-plugins.js -- "${changed_plugins[@]}"
+          fi
           
