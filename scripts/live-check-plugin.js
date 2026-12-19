@@ -166,6 +166,19 @@ function defaultFilterValues(plugin) {
   );
 }
 
+export function validateParseNovelResult(novel, expectedPath, chapters) {
+  if (!novel?.name) {
+    return 'Missing novel name';
+  }
+  if (novel.path !== expectedPath) {
+    return `SourceNovel.path mismatch: expected "${expectedPath}", got "${novel.path}"`;
+  }
+  if (!chapters || chapters.length === 0) {
+    return 'No chapters returned';
+  }
+  return null;
+}
+
 async function runChecks(plugin) {
   const steps = [];
   const filters = defaultFilterValues(plugin);
@@ -238,11 +251,14 @@ async function runChecks(plugin) {
       );
       chapters = page?.chapters;
     }
-    if (!novel?.name || !chapters || chapters.length === 0) {
+    const validationError = validateParseNovelResult(
+      novel,
+      firstNovel.path,
+      chapters,
+    );
+    if (validationError) {
       parseNovelStep.status = 'FAIL';
-      parseNovelStep.detail = !novel?.name
-        ? 'Missing novel name'
-        : 'No chapters returned';
+      parseNovelStep.detail = validationError;
       return steps;
     }
     parseNovelStep.status = 'PASS';
