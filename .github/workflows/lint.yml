@@ -70,4 +70,8 @@ jobs:
           if [ "${#changed_plugins[@]}" -gt 0 ]; then
             ./node_modules/.bin/eslint --no-warn-ignored -- "${changed_plugins[@]}"
           fi
+
+      - name: Typecheck Plugins
+        if: steps.changed-files.outputs.any_changed == 'true'
+        run: ./node_modules/.bin/tsc --project tsconfig.production.json --noEmit
           
