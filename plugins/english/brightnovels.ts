@@ -13,8 +13,11 @@ import { load as parseHTML } from 'cheerio';
 /**
  * brightnovels.com is a Laravel + Inertia app: each page carries its data as
  * JSON in `#app[data-page]`. A novel's chapter list comes from
- * `series/<slug>/chapters` (JSON). A chapter with a price that the reader has
- * not unlocked is marked 🔒.
+ * `series/<slug>/chapters` (JSON), which returns `chapters` and
+ * `unlockedChapterIds`. A chapter is locked while `is_premium` is true (or
+ * `price > 0` when `is_premium` is absent) and its `id` is not in
+ * `unlockedChapterIds`; `unlocked_at` is the scheduled auto-unlock timestamp,
+ * not a user-unlock flag. Locked chapters are marked 🔒.
  */
 const SITE = 'https://brightnovels.com/';
 
@@ -27,11 +30,13 @@ type SiteNovel = {
   user?: { name?: string };
 };
 type SiteChapter = {
+  id?: number;
   number: number;
   slug?: string | number;
   name?: string;
   title?: string;
   price?: number;
+  is_premium?: boolean;
   unlocked_at?: string | null;
   index_at?: string;
   created_at?: string;
@@ -83,7 +88,7 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
   name = 'Bright Novels';
   icon = 'src/en/brightnovels/icon.png';
   site = SITE;
-  version = '1.0.0';
+  version = '1.0.1';
 
   pluginSettings = {
     hideLocked: {
@@ -218,7 +223,7 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
       filters,
     }: Plugin.PopularNovelsOptions<typeof this.filters>,
   ): Promise<Plugin.NovelItem[]> {
-    const sort = showLatestNovels ? 'updated' : filters?.sort?.value ?? '';
+    const sort = showLatestNovels ? 'updated' : (filters?.sort?.value ?? '');
     const query = ['page=' + pageNo];
     if (sort) {
       const [by, order] = sort.split(':');
@@ -273,7 +278,10 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
       throw createPluginError(PluginError.NovelNotFound, { url: SITE + path });
     }
     const listUrl = SITE + path + '/chapters';
-    const list = await this.fetchJson<{ chapters?: SiteChapter[] }>(listUrl);
+    const list = await this.fetchJson<{
+      chapters?: SiteChapter[];
+      unlockedChapterIds?: (number | string)[];
+    }>(listUrl);
     let raw: SiteChapter[];
     if (Array.isArray(list.chapters)) raw = list.chapters;
     else if (Array.isArray(props.allChapters)) {
@@ -284,10 +292,19 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
         url: listUrl,
       });
     }
-    const hideLocked = storage.get('hideLocked');
+    const unlockedIds = Array.isArray(list.unlockedChapterIds)
+      ? list.unlockedChapterIds
+      : Array.isArray(props.unlockedChapterIds)
+        ? (props.unlockedChapterIds as (number | string)[])
+        : [];
+    const unlockedSet = new Set(unlockedIds.map(String));
+    const hideLocked = Boolean(storage.get('hideLocked'));
     const chapters: Plugin.ChapterItem[] = [];
     for (const c of raw) {
-      const locked = (c.price || 0) > 0 && !c.unlocked_at;
+      const isPremium =
+        c.is_premium !== undefined ? Boolean(c.is_premium) : (c.price || 0) > 0;
+      const locked =
+        isPremium && (c.id === undefined || !unlockedSet.has(String(c.id)));
       if (locked && hideLocked) continue;
       chapters.push({
         name:
