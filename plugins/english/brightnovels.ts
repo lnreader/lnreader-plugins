@@ -1,23 +1,25 @@
 import { fetchApi } from '@libs/fetch';
 import { Filters, FilterTypes } from '@libs/filterInputs';
+import { NovelStatus } from '@libs/novelStatus';
 import {
   assertNoChallenge,
   checkResponse,
   createPluginError,
   PluginError,
+  PluginErrorCode,
 } from '@libs/pluginError';
 import { storage } from '@libs/storage';
 import { Plugin } from '@/types/plugin';
-import { load as parseHTML } from 'cheerio';
 
 /**
- * brightnovels.com is a Laravel + Inertia app: each page carries its data as
- * JSON in `#app[data-page]`. A novel's chapter list comes from
- * `series/<slug>/chapters` (JSON), which returns `chapters` and
- * `unlockedChapterIds`. A chapter is locked while `is_premium` is true (or
- * `price > 0` when `is_premium` is absent) and its `id` is not in
- * `unlockedChapterIds`; `unlocked_at` is the scheduled auto-unlock timestamp,
- * not a user-unlock flag. Locked chapters are marked 🔒.
+ * brightnovels.com is a Laravel + Inertia app: the initial HTML embeds page
+ * data JSON in `#app[data-page]`, and once the Inertia asset version is known
+ * subsequent requests fetch compact partial JSON via `X-Inertia` headers.
+ * A novel's chapter list comes from `series/<slug>/chapters` (JSON), which
+ * returns `chapters` and `unlockedChapterIds`. A chapter is locked while
+ * `is_premium` is true (or `price > 0` when `is_premium` is absent) and its
+ * `id` is not in `unlockedChapterIds`; `unlocked_at` is the scheduled
+ * auto-unlock timestamp, not a user-unlock flag. Locked chapters are marked 🔒.
  */
 const SITE = 'https://brightnovels.com/';
 
@@ -27,6 +29,8 @@ type SiteNovel = {
   coverImage?: string;
   cover?: { path?: string };
   description?: string;
+  story_state?: string;
+  genres?: { name?: string }[];
   user?: { name?: string };
 };
 type SiteChapter = {
@@ -41,6 +45,104 @@ type SiteChapter = {
   index_at?: string;
   created_at?: string;
 };
+type InertiaPage = {
+  component?: string;
+  version?: string;
+  props?: Record<string, unknown>;
+};
+
+const ENTITY_MAP: Record<string, string> = {
+  quot: '"',
+  apos: "'",
+  lt: '<',
+  gt: '>',
+  amp: '&',
+  nbsp: ' ',
+};
+
+const decodeHtmlEntities = (text: string): string =>
+  text.replace(
+    /&(?:#(\d+)|#x([0-9a-fA-F]+)|(quot|apos|lt|gt|amp|nbsp));/g,
+    (match, dec, hex, named) => {
+      if (named) return ENTITY_MAP[named];
+      const code = dec ? parseInt(dec, 10) : parseInt(hex, 16);
+      if (Number.isNaN(code)) return match;
+      if (code <= 0xffff) return String.fromCharCode(code);
+      const cp = code - 0x10000;
+      return String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+    },
+  );
+
+const extractDataPage = (html: string): InertiaPage | undefined => {
+  const appIdx = html.search(/id=["']app["']/);
+  let attrIdx =
+    appIdx !== -1
+      ? html.indexOf('data-page=', appIdx)
+      : html.indexOf('data-page=');
+  if (attrIdx === -1 && appIdx !== -1) attrIdx = html.indexOf('data-page=');
+  if (attrIdx === -1) return undefined;
+  const quote = html[attrIdx + 10];
+  if (quote !== '"' && quote !== "'") return undefined;
+  const start = attrIdx + 11;
+  const end = html.indexOf(quote, start);
+  if (end === -1) return undefined;
+  try {
+    const parsed = JSON.parse(decodeHtmlEntities(html.slice(start, end)));
+    return parsed && typeof parsed === 'object'
+      ? (parsed as InertiaPage)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const htmlToText = (html: string): string =>
+  decodeHtmlEntities(
+    html
+      .replace(/<(?:script|style)\b[^>]*>[\s\S]*?<\/(?:script|style)>/gi, '')
+      .replace(/(?:<br\s*\/?>|<\/(?:p|div|li|h[1-6])>)/gi, '\n')
+      .replace(/<[^>]+>/g, ''),
+  )
+    .split('\n')
+    .map(line => line.replace(/\s+/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+const hasReadableContent = (html: string): boolean => {
+  if (/<img\b/i.test(html)) return true;
+  const text = decodeHtmlEntities(
+    html
+      .replace(/<(?:script|style)\b[^>]*>[\s\S]*?<\/(?:script|style)>/gi, '')
+      .replace(/<[^>]+>/g, ''),
+  ).trim();
+  return text.length > 0;
+};
+
+const mapStatus = (storyState?: string): string | undefined => {
+  switch ((storyState || '').toLowerCase().trim()) {
+    case 'ongoing':
+      return NovelStatus.Ongoing;
+    case 'completed':
+      return NovelStatus.Completed;
+    case 'hiatus':
+      return NovelStatus.OnHiatus;
+    case 'dropped':
+    case 'cancelled':
+    case 'canceled':
+      return NovelStatus.Cancelled;
+    default:
+      return undefined;
+  }
+};
+
+const settle = <T>(
+  promise: Promise<T>,
+): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> =>
+  promise.then(
+    value => ({ ok: true as const, value }),
+    error => ({ ok: false as const, error }),
+  );
 
 const clean = (s: unknown): string =>
   String(s ?? '')
@@ -89,6 +191,8 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
   icon = 'src/en/brightnovels/icon.png';
   site = SITE;
   version = '1.0.1';
+
+  private inertiaVersion = '';
 
   pluginSettings = {
     hideLocked: {
@@ -175,23 +279,15 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
     },
   } satisfies Filters;
 
-  private async fetchText(url: string, accept?: string): Promise<string> {
-    const r = await fetchApi(
-      url,
-      accept
-        ? {
-            headers: { 'Accept': accept, 'X-Requested-With': 'XMLHttpRequest' },
-          }
-        : undefined,
-    );
+  private async fetchJson<T>(url: string): Promise<T> {
+    const r = await fetchApi(url, {
+      headers: {
+        Accept: 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+    });
     checkResponse(r);
     const text = await r.text();
-    if (!accept) assertNoChallenge(text, url, r.url);
-    return text;
-  }
-
-  private async fetchJson<T>(url: string): Promise<T> {
-    const text = await this.fetchText(url, 'application/json');
     try {
       return JSON.parse(text) as T;
     } catch {
@@ -199,16 +295,70 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
     }
   }
 
-  /** The Inertia page props of a page, from `#app[data-page]`. */
-  private async pageProps(url: string): Promise<Record<string, unknown>> {
-    const $ = parseHTML(await this.fetchText(url));
-    const raw =
-      $('#app').attr('data-page') || $('[data-page]').attr('data-page');
-    try {
-      const props = raw ? JSON.parse(raw).props : undefined;
-      if (props && typeof props === 'object') return props;
-    } catch {
-      // reported below
+  private captureVersion(page: InertiaPage): void {
+    if (typeof page.version === 'string' && page.version) {
+      this.inertiaVersion = page.version;
+    }
+  }
+
+  /**
+   * Fetch Inertia page props. Uses partial JSON (`X-Inertia`) once the asset
+   * version is known, falling back to HTML `#app[data-page]` on cold start,
+   * version mismatch (HTTP 409), or unexpected HTML responses (e.g. challenge).
+   */
+  private async pageProps(
+    url: string,
+    component: string,
+    partialData: string[],
+    notFoundCode?: PluginErrorCode,
+  ): Promise<Record<string, unknown>> {
+    const checkOpts = notFoundCode ? { notFoundCode } : undefined;
+
+    if (this.inertiaVersion) {
+      const r = await fetchApi(url, {
+        headers: {
+          Accept: 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          'X-Inertia': 'true',
+          'X-Inertia-Version': this.inertiaVersion,
+          'X-Inertia-Partial-Component': component,
+          'X-Inertia-Partial-Data': partialData.join(','),
+        },
+      });
+      if (r.status === 409) {
+        this.inertiaVersion = '';
+      } else {
+        checkResponse(r, checkOpts);
+        const text = await r.text();
+        try {
+          const page = JSON.parse(text) as InertiaPage;
+          if (page && page.props && typeof page.props === 'object') {
+            this.captureVersion(page);
+            return page.props;
+          }
+        } catch {
+          assertNoChallenge(text, url, r.url);
+          const page = extractDataPage(text);
+          if (page && page.props && typeof page.props === 'object') {
+            this.captureVersion(page);
+            return page.props;
+          }
+        }
+        throw createPluginError(PluginError.InvalidResponse, {
+          message: 'Bright Novels: no page data (the layout may have changed).',
+          url,
+        });
+      }
+    }
+
+    const r = await fetchApi(url);
+    checkResponse(r, checkOpts);
+    const text = await r.text();
+    assertNoChallenge(text, url, r.url);
+    const page = extractDataPage(text);
+    if (page && page.props && typeof page.props === 'object') {
+      this.captureVersion(page);
+      return page.props;
     }
     throw createPluginError(PluginError.InvalidResponse, {
       message: 'Bright Novels: no page data (the layout may have changed).',
@@ -242,7 +392,7 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
       query.push('tags=' + tags.map(encodeURIComponent).join(','));
     }
     const url = SITE + 'series?' + query.join('&');
-    const props = await this.pageProps(url);
+    const props = await this.pageProps(url, 'Series/Index', ['seriesList']);
     const list = (props.seriesList as { data?: SiteNovel[] } | undefined)?.data;
     if (!Array.isArray(list)) {
       throw createPluginError(PluginError.InvalidResponse, {
@@ -272,31 +422,49 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const path = 'series/' + slugOf(novelPath);
-    const props = await this.pageProps(SITE + path);
+    const seriesUrl = SITE + path;
+    const listUrl = seriesUrl + '/chapters';
+    const [pageRes, listRes] = await Promise.all([
+      settle(
+        this.pageProps(
+          seriesUrl,
+          'Series/Show',
+          ['series', 'unlockedChapterIds'],
+          PluginError.NovelNotFound,
+        ),
+      ),
+      settle(
+        this.fetchJson<{
+          chapters?: SiteChapter[];
+          unlockedChapterIds?: (number | string)[];
+        }>(listUrl),
+      ),
+    ]);
+    if (!pageRes.ok) throw pageRes.error;
+    const props = pageRes.value;
     const series = props.series as SiteNovel | undefined;
     if (!series || !series.title) {
-      throw createPluginError(PluginError.NovelNotFound, { url: SITE + path });
+      throw createPluginError(PluginError.NovelNotFound, { url: seriesUrl });
     }
-    const listUrl = SITE + path + '/chapters';
-    const list = await this.fetchJson<{
-      chapters?: SiteChapter[];
-      unlockedChapterIds?: (number | string)[];
-    }>(listUrl);
+    const list = listRes.ok ? listRes.value : undefined;
     let raw: SiteChapter[];
-    if (Array.isArray(list.chapters)) raw = list.chapters;
+    if (list && Array.isArray(list.chapters)) raw = list.chapters;
     else if (Array.isArray(props.allChapters)) {
       raw = props.allChapters as SiteChapter[];
+    } else if (!listRes.ok) {
+      throw listRes.error;
     } else {
       throw createPluginError(PluginError.InvalidResponse, {
         message: 'Bright Novels returned no chapter list.',
         url: listUrl,
       });
     }
-    const unlockedIds = Array.isArray(list.unlockedChapterIds)
-      ? list.unlockedChapterIds
-      : Array.isArray(props.unlockedChapterIds)
-        ? (props.unlockedChapterIds as (number | string)[])
-        : [];
+    const unlockedIds =
+      list && Array.isArray(list.unlockedChapterIds)
+        ? list.unlockedChapterIds
+        : Array.isArray(props.unlockedChapterIds)
+          ? (props.unlockedChapterIds as (number | string)[])
+          : [];
     const unlockedSet = new Set(unlockedIds.map(String));
     const hideLocked = Boolean(storage.get('hideLocked'));
     const chapters: Plugin.ChapterItem[] = [];
@@ -326,18 +494,34 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
     const cover = coverUrl(series);
     if (cover) novel.cover = cover;
     if (series.description) {
-      novel.summary = clean(
-        parseHTML('<x>' + series.description + '</x>').text(),
-      );
+      const summary = htmlToText(series.description);
+      if (summary) novel.summary = summary;
     }
     if (series.user?.name) novel.author = clean(series.user.name);
+    const status = mapStatus(series.story_state);
+    if (status) novel.status = status;
+    if (Array.isArray(series.genres) && series.genres.length) {
+      const genres = series.genres
+        .map(g => clean(g?.name))
+        .filter(Boolean)
+        .join(', ');
+      if (genres) novel.genres = genres;
+    }
     return novel;
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
-    const url = SITE + chapterPath;
-    const props = await this.pageProps(url);
-    const chapter = (props.chapter || {}) as {
+    const url = SITE + chapterPath.replace(/^\/+/, '');
+    const props = await this.pageProps(
+      url,
+      'Chapter/Show',
+      ['chapter', 'isUnlocked'],
+      PluginError.ChapterNotFound,
+    );
+    if (!props.chapter || typeof props.chapter !== 'object') {
+      throw createPluginError(PluginError.ChapterNotFound, { url });
+    }
+    const chapter = props.chapter as {
       content?: string;
       is_premium?: boolean;
     };
@@ -351,13 +535,13 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
         url,
       });
     }
-    if (!chapter.content) {
+    if (!chapter.content || !hasReadableContent(chapter.content)) {
       throw createPluginError(PluginError.EmptyContent, { url });
     }
     return chapter.content;
   }
 
-  resolveUrl = (path: string): string => SITE + path;
+  resolveUrl = (path: string): string => SITE + path.replace(/^\/+/, '');
 }
 
 export default new BrightNovelsPlugin();
