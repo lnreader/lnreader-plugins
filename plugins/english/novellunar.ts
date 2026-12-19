@@ -509,12 +509,8 @@ class NovellunarPlugin implements Plugin.PluginBase {
       'novel',
       obj =>
         Boolean(clean(resolveRscString(stream, obj.title))) &&
-        Boolean(
-          obj.description ||
-          obj.author ||
-          obj.status ||
-          obj.genres ||
-          obj.category,
+        ['description', 'author', 'status', 'genres', 'category'].some(k =>
+          Boolean(obj[k]),
         ),
     ) as NovelMeta | null;
 
