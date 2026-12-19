@@ -9,6 +9,7 @@ import {
   PluginErrorCode,
 } from '@libs/pluginError';
 import { storage } from '@libs/storage';
+import { Parser } from 'htmlparser2';
 import { Plugin } from '@/types/plugin';
 
 /**
@@ -51,43 +52,39 @@ type InertiaPage = {
   props?: Record<string, unknown>;
 };
 
-const ENTITY_MAP: Record<string, string> = {
-  quot: '"',
-  apos: "'",
-  lt: '<',
-  gt: '>',
-  amp: '&',
-  nbsp: ' ',
-};
-
-const decodeHtmlEntities = (text: string): string =>
-  text.replace(
-    /&(?:#(\d+)|#x([0-9a-fA-F]+)|(quot|apos|lt|gt|amp|nbsp));/g,
-    (match, dec, hex, named) => {
-      if (named) return ENTITY_MAP[named];
-      const code = dec ? parseInt(dec, 10) : parseInt(hex, 16);
-      if (Number.isNaN(code)) return match;
-      if (code <= 0xffff) return String.fromCharCode(code);
-      const cp = code - 0x10000;
-      return String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
-    },
-  );
+const BLOCK_END_TAGS = new Set([
+  'p',
+  'div',
+  'li',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+]);
 
 const extractDataPage = (html: string): InertiaPage | undefined => {
-  const appIdx = html.search(/id=["']app["']/);
-  let attrIdx =
-    appIdx !== -1
-      ? html.indexOf('data-page=', appIdx)
-      : html.indexOf('data-page=');
-  if (attrIdx === -1 && appIdx !== -1) attrIdx = html.indexOf('data-page=');
-  if (attrIdx === -1) return undefined;
-  const quote = html[attrIdx + 10];
-  if (quote !== '"' && quote !== "'") return undefined;
-  const start = attrIdx + 11;
-  const end = html.indexOf(quote, start);
-  if (end === -1) return undefined;
+  let matched: string | undefined;
+  let fallback: string | undefined;
+  const parser = new Parser({
+    onopentag(_name, attribs) {
+      const dataPage = attribs['data-page'];
+      if (!dataPage) return;
+      if (attribs.id === 'app') {
+        matched = dataPage;
+        parser.pause();
+      } else if (fallback === undefined) {
+        fallback = dataPage;
+      }
+    },
+  });
+  parser.write(html);
+  parser.end();
+  const raw = matched ?? fallback;
+  if (!raw) return undefined;
   try {
-    const parsed = JSON.parse(decodeHtmlEntities(html.slice(start, end)));
+    const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object'
       ? (parsed as InertiaPage)
       : undefined;
@@ -96,28 +93,43 @@ const extractDataPage = (html: string): InertiaPage | undefined => {
   }
 };
 
-const htmlToText = (html: string): string =>
-  decodeHtmlEntities(
-    html
-      .replace(/<(?:script|style)\b[^>]*>[\s\S]*?<\/(?:script|style)>/gi, '')
-      .replace(/(?:<br\s*\/?>|<\/(?:p|div|li|h[1-6])>)/gi, '\n')
-      .replace(/<[^>]+>/g, ''),
-  )
+const htmlToText = (html: string): string => {
+  const parts: string[] = [];
+  let hiddenDepth = 0;
+  const parser = new Parser({
+    onopentag(name) {
+      if (name === 'script' || name === 'style') {
+        hiddenDepth++;
+      } else if (hiddenDepth > 0) {
+        hiddenDepth++;
+      } else if (name === 'br') {
+        parts.push('\n');
+      }
+    },
+    ontext(text) {
+      if (hiddenDepth === 0) parts.push(text);
+    },
+    onclosetag(name) {
+      if (hiddenDepth > 0) {
+        hiddenDepth--;
+      } else if (BLOCK_END_TAGS.has(name)) {
+        parts.push('\n');
+      }
+    },
+  });
+  parser.write(html);
+  parser.end();
+  return parts
+    .join('')
     .split('\n')
     .map(line => line.replace(/\s+/g, ' ').trim())
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
-
-const hasReadableContent = (html: string): boolean => {
-  if (/<img\b/i.test(html)) return true;
-  const text = decodeHtmlEntities(
-    html
-      .replace(/<(?:script|style)\b[^>]*>[\s\S]*?<\/(?:script|style)>/gi, '')
-      .replace(/<[^>]+>/g, ''),
-  ).trim();
-  return text.length > 0;
 };
+
+const hasReadableContent = (html: string): boolean =>
+  /<img\b/i.test(html) || htmlToText(html).length > 0;
 
 const mapStatus = (storyState?: string): string | undefined => {
   switch ((storyState || '').toLowerCase().trim()) {
@@ -190,7 +202,7 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
   name = 'Bright Novels';
   icon = 'src/en/brightnovels/icon.png';
   site = SITE;
-  version = '1.0.1';
+  version = '1.1.0';
 
   private inertiaVersion = '';
 
@@ -291,6 +303,7 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
     try {
       return JSON.parse(text) as T;
     } catch {
+      assertNoChallenge(text, url, r.url);
       throw createPluginError(PluginError.InvalidResponse, { url });
     }
   }
@@ -299,6 +312,30 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
     if (typeof page.version === 'string' && page.version) {
       this.inertiaVersion = page.version;
     }
+  }
+
+  private parsePageObject(
+    page: InertiaPage | undefined,
+  ): Record<string, unknown> | undefined {
+    if (page && page.props && typeof page.props === 'object') {
+      this.captureVersion(page);
+      return page.props;
+    }
+    return undefined;
+  }
+
+  private parseHtmlProps(
+    text: string,
+    url: string,
+    responseUrl: string,
+  ): Record<string, unknown> {
+    assertNoChallenge(text, url, responseUrl);
+    const props = this.parsePageObject(extractDataPage(text));
+    if (props) return props;
+    throw createPluginError(PluginError.InvalidResponse, {
+      message: 'Bright Novels: no page data (the layout may have changed).',
+      url,
+    });
   }
 
   /**
@@ -330,20 +367,14 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
       } else {
         checkResponse(r, checkOpts);
         const text = await r.text();
+        let page: InertiaPage | undefined;
         try {
-          const page = JSON.parse(text) as InertiaPage;
-          if (page && page.props && typeof page.props === 'object') {
-            this.captureVersion(page);
-            return page.props;
-          }
+          page = JSON.parse(text) as InertiaPage;
         } catch {
-          assertNoChallenge(text, url, r.url);
-          const page = extractDataPage(text);
-          if (page && page.props && typeof page.props === 'object') {
-            this.captureVersion(page);
-            return page.props;
-          }
+          return this.parseHtmlProps(text, url, r.url);
         }
+        const props = this.parsePageObject(page);
+        if (props) return props;
         throw createPluginError(PluginError.InvalidResponse, {
           message: 'Bright Novels: no page data (the layout may have changed).',
           url,
@@ -354,16 +385,7 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
     const r = await fetchApi(url);
     checkResponse(r, checkOpts);
     const text = await r.text();
-    assertNoChallenge(text, url, r.url);
-    const page = extractDataPage(text);
-    if (page && page.props && typeof page.props === 'object') {
-      this.captureVersion(page);
-      return page.props;
-    }
-    throw createPluginError(PluginError.InvalidResponse, {
-      message: 'Bright Novels: no page data (the layout may have changed).',
-      url,
-    });
+    return this.parseHtmlProps(text, url, r.url);
   }
 
   async popularNovels(
@@ -446,33 +468,29 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
     if (!series || !series.title) {
       throw createPluginError(PluginError.NovelNotFound, { url: seriesUrl });
     }
-    const list = listRes.ok ? listRes.value : undefined;
-    let raw: SiteChapter[];
-    if (list && Array.isArray(list.chapters)) raw = list.chapters;
-    else if (Array.isArray(props.allChapters)) {
-      raw = props.allChapters as SiteChapter[];
-    } else if (!listRes.ok) {
-      throw listRes.error;
-    } else {
+    if (!listRes.ok) throw listRes.error;
+    const list = listRes.value;
+    if (!Array.isArray(list.chapters)) {
       throw createPluginError(PluginError.InvalidResponse, {
         message: 'Bright Novels returned no chapter list.',
         url: listUrl,
       });
     }
-    const unlockedIds =
-      list && Array.isArray(list.unlockedChapterIds)
-        ? list.unlockedChapterIds
-        : Array.isArray(props.unlockedChapterIds)
-          ? (props.unlockedChapterIds as (number | string)[])
-          : [];
+    const raw = list.chapters;
+    const unlockedIds = Array.isArray(list.unlockedChapterIds)
+      ? list.unlockedChapterIds
+      : Array.isArray(props.unlockedChapterIds)
+        ? (props.unlockedChapterIds as (number | string)[])
+        : [];
     const unlockedSet = new Set(unlockedIds.map(String));
-    const hideLocked = Boolean(storage.get('hideLocked'));
+    const rawHideLocked = storage.get('hideLocked');
+    const hideLocked = rawHideLocked === true || rawHideLocked === 'true';
     const chapters: Plugin.ChapterItem[] = [];
     for (const c of raw) {
       const isPremium =
-        c.is_premium !== undefined ? Boolean(c.is_premium) : (c.price || 0) > 0;
+        c.is_premium != null ? Boolean(c.is_premium) : (c.price || 0) > 0;
       const locked =
-        isPremium && (c.id === undefined || !unlockedSet.has(String(c.id)));
+        isPremium && (c.id == null || !unlockedSet.has(String(c.id)));
       if (locked && hideLocked) continue;
       chapters.push({
         name:
@@ -511,7 +529,7 @@ class BrightNovelsPlugin implements Plugin.PluginBase {
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
-    const url = SITE + chapterPath.replace(/^\/+/, '');
+    const url = this.resolveUrl(chapterPath);
     const props = await this.pageProps(
       url,
       'Chapter/Show',
