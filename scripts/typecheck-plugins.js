@@ -2,10 +2,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
+
+export function resolveTscEntrypoint(repoRoot = REPO_ROOT) {
+  const req = createRequire(path.join(repoRoot, 'package.json'));
+  return req.resolve('typescript/bin/tsc');
+}
 
 export function filterCheckablePlugins(paths) {
   return paths.filter(rawPath => {
@@ -40,18 +46,15 @@ export function typecheckPlugins(inputPaths, { repoRoot = REPO_ROOT } = {}) {
     };
     fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8');
 
-    const tscBin = path.join(
-      repoRoot,
-      'node_modules/.bin',
-      process.platform === 'win32' ? 'tsc.cmd' : 'tsc',
-    );
-    const res = spawnSync(tscBin, ['-p', cfgPath], {
+    const tscEntrypoint = resolveTscEntrypoint(repoRoot);
+    const res = spawnSync(process.execPath, [tscEntrypoint, '-p', cfgPath], {
       cwd: repoRoot,
       encoding: 'utf8',
     });
-    const output = `${res.stdout || ''}${res.stderr || ''}`.trim();
-    const status = res.status ?? 1;
-    return { ok: status === 0, status, output, skipped: false };
+    const errorText = res.error ? `${res.error.message}\n` : '';
+    const output = `${errorText}${res.stdout || ''}${res.stderr || ''}`.trim();
+    const status = res.error || res.status === null ? 1 : res.status;
+    return { ok: !res.error && status === 0, status, output, skipped: false };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

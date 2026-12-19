@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   filterCheckablePlugins,
+  resolveTscEntrypoint,
   typecheckPlugins,
 } from './typecheck-plugins.js';
 
@@ -18,6 +19,15 @@ describe('typecheck-plugins', () => {
       'scripts/live-check-plugin.js',
     ]);
     assert.deepEqual(filtered, ['plugins/english/novellunar.ts']);
+  });
+
+  it('resolves TypeScript JS entrypoint instead of .cmd wrapper', () => {
+    const entry = resolveTscEntrypoint().replace(/\\/g, '/');
+    assert.ok(
+      entry.endsWith('/typescript/bin/tsc'),
+      `Expected typescript/bin/tsc entrypoint, got: ${entry}`,
+    );
+    assert.equal(entry.toLowerCase().endsWith('.cmd'), false);
   });
 
   it('skips cleanly when no checkable plugins are provided', () => {
