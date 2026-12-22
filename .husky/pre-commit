@@ -1,1 +1,3 @@
+# Skip lint-staged during merge commits so unrelated upstream files are not rewritten
+[ -f "$(git rev-parse --git-path MERGE_HEAD)" ] && exit 0
 npx lint-staged
