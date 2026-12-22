@@ -4,6 +4,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  loadPluginInstance,
+  parseCliArgs,
   suggestMatchingPluginPaths,
   validateParseNovelResult,
 } from './live-check-plugin.js';
@@ -113,5 +115,114 @@ describe('validateParseNovelResult', () => {
       ),
       'No chapters returned',
     );
+  });
+});
+
+describe('live-check-plugin parseCliArgs', () => {
+  it('parses repeatable --setting flags, coerces booleans, and preserves "=" in values', () => {
+    const parsed = parseCliArgs([
+      '--setting',
+      'hideLocked=true',
+      'plugins/english/foo.ts',
+      '--setting=showAds=false',
+      '--setting',
+      'url=https://example.com/?a=1&b=2',
+      'plugins/english/bar.ts',
+    ]);
+    assert.deepEqual(parsed.pluginPaths, [
+      'plugins/english/foo.ts',
+      'plugins/english/bar.ts',
+    ]);
+    assert.deepEqual(parsed.settings, {
+      hideLocked: true,
+      showAds: false,
+      url: 'https://example.com/?a=1&b=2',
+    });
+  });
+
+  it('throws on missing value, missing "=", empty key, or unknown option', () => {
+    assert.throws(() => parseCliArgs(['--setting']), /requires a key=value/);
+    assert.throws(() => parseCliArgs(['--setting', 'hideLocked']), /key=value/);
+    assert.throws(() => parseCliArgs(['--setting', '=true']), /key=value/);
+    assert.throws(() => parseCliArgs(['--unknown']), /Unknown option/);
+  });
+});
+
+describe('live-check-plugin --setting storage seeding', () => {
+  it('seeds storage before plugin module evaluation and leaves it empty by default', async () => {
+    const tmpDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'live-check-settings-'),
+    );
+    const pluginFile = path.join(tmpDir, 'seeded.ts');
+    try {
+      await fs.writeFile(
+        pluginFile,
+        [
+          "import { storage } from '@libs/storage';",
+          'class SeededPlugin {',
+          "  initHideLocked = storage.get('hideLocked');",
+          '  read(key: string) {',
+          '    return storage.get(key);',
+          '  }',
+          '}',
+          'export default new SeededPlugin();',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const defaultPlugin = await loadPluginInstance(pluginFile);
+      assert.equal(defaultPlugin.initHideLocked, undefined);
+      assert.equal(defaultPlugin.read('hideLocked'), undefined);
+      assert.equal(defaultPlugin.read('token'), undefined);
+
+      const seededPlugin = await loadPluginInstance(pluginFile, {
+        hideLocked: true,
+        token: 'abc=123',
+      });
+      assert.equal(seededPlugin.initHideLocked, true);
+      assert.equal(seededPlugin.read('hideLocked'), true);
+      assert.equal(seededPlugin.read('token'), 'abc=123');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves dollar replacement sequences in setting keys and values', async () => {
+    const tmpDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'live-check-dollar-'),
+    );
+    const pluginFile = path.join(tmpDir, 'dollar.ts');
+    try {
+      await fs.writeFile(
+        pluginFile,
+        [
+          "import { storage } from '@libs/storage';",
+          'class DollarPlugin {',
+          '  read(key: string) {',
+          '    return storage.get(key);',
+          '  }',
+          '}',
+          'export default new DollarPlugin();',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const seededPlugin = await loadPluginInstance(pluginFile, {
+        token: 'abc$&123',
+        after: "x$'y",
+        before: 'a$`b',
+        literal: 'p$$q',
+        'key$&': 'val$$1',
+      });
+      assert.equal(seededPlugin.read('token'), 'abc$&123');
+      assert.equal(seededPlugin.read('after'), "x$'y");
+      assert.equal(seededPlugin.read('before'), 'a$`b');
+      assert.equal(seededPlugin.read('literal'), 'p$$q');
+      assert.equal(seededPlugin.read('key$&'), 'val$$1');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

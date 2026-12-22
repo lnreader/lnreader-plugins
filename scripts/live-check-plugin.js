@@ -101,8 +101,76 @@ async function withTimeout(promise, ms, label) {
   }
 }
 
-async function bundlePlugin(pluginPath) {
+export function parseCliArgs(argv) {
+  const pluginPaths = [];
+  const settings = {};
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--setting' || arg.startsWith('--setting=')) {
+      const raw =
+        arg === '--setting' ? argv[++i] : arg.slice('--setting='.length);
+      if (raw === undefined) {
+        throw new Error('--setting requires a key=value argument.');
+      }
+      const eqIndex = raw.indexOf('=');
+      if (eqIndex <= 0) {
+        throw new Error(
+          `Invalid --setting value "${raw}" (expected key=value).`,
+        );
+      }
+      const key = raw.slice(0, eqIndex);
+      const rawValue = raw.slice(eqIndex + 1);
+      settings[key] =
+        rawValue === 'true' ? true : rawValue === 'false' ? false : rawValue;
+    } else if (arg.startsWith('--')) {
+      throw new Error(`Unknown option: ${arg}`);
+    } else {
+      pluginPaths.push(arg);
+    }
+  }
+
+  return { pluginPaths, settings };
+}
+
+function createStorageSeedPlugin(settings) {
+  const entries = Object.entries(settings);
+  if (entries.length === 0) return null;
+
+  const storageLibPath = path.resolve(REPO_ROOT, 'src/lib/storage.ts');
+  const seedLines = entries
+    .map(
+      ([key, value]) =>
+        `storage.set(${JSON.stringify(key)}, ${JSON.stringify(value)});`,
+    )
+    .join('\n');
+
+  return {
+    name: 'seed-plugin-settings',
+    setup(build) {
+      build.onLoad({ filter: /storage\.ts$/ }, async args => {
+        if (path.resolve(args.path) !== storageLibPath) {
+          return undefined;
+        }
+        const source = await fs.readFile(args.path, 'utf8');
+        const marker = 'export const storage = new Storage();';
+        if (!source.includes(marker)) {
+          throw new Error(
+            'Could not find storage export marker in src/lib/storage.ts.',
+          );
+        }
+        return {
+          contents: source.replace(marker, () => `${marker}\n${seedLines}`),
+          loader: 'ts',
+        };
+      });
+    },
+  };
+}
+
+async function bundlePlugin(pluginPath, settings = {}) {
   const absPath = path.resolve(REPO_ROOT, pluginPath);
+  const seedPlugin = createStorageSeedPlugin(settings);
   const result = await esbuild.build({
     entryPoints: [absPath],
     bundle: true,
@@ -115,6 +183,7 @@ async function bundlePlugin(pluginPath) {
       '@libs': path.join(REPO_ROOT, 'src/libs'),
       '@': path.join(REPO_ROOT, 'src'),
     },
+    ...(seedPlugin ? { plugins: [seedPlugin] } : {}),
   });
   const code = result.outputFiles[0].text;
   const unique = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -126,8 +195,8 @@ async function bundlePlugin(pluginPath) {
   return tmpFile;
 }
 
-async function loadPluginInstance(pluginPath) {
-  const bundledPath = await bundlePlugin(pluginPath);
+export async function loadPluginInstance(pluginPath, settings = {}) {
+  const bundledPath = await bundlePlugin(pluginPath, settings);
   try {
     // Plain CJS require(), not ESM import() — importing a CJS module from an
     // ESM context wraps the whole `module.exports` as `.default` (so a
@@ -379,7 +448,7 @@ export async function suggestMatchingPluginPaths(pluginPath) {
   return '';
 }
 
-async function checkPlugin(pluginPath) {
+async function checkPlugin(pluginPath, settings = {}) {
   const result = { pluginPath, steps: [], loadError: null };
   // Parked broken sources are deliberately excluded from production
   // compilation (see tsconfig.production.json) — live-checking them can
@@ -394,7 +463,7 @@ async function checkPlugin(pluginPath) {
   }
   let plugin;
   try {
-    plugin = await loadPluginInstance(pluginPath);
+    plugin = await loadPluginInstance(pluginPath, settings);
   } catch (error) {
     const hint = await suggestMatchingPluginPaths(pluginPath);
     result.loadError = hint ? `${error.message}\n${hint}` : error.message;
@@ -469,10 +538,22 @@ function printReport(results) {
 }
 
 async function main() {
-  const pluginPaths = process.argv.slice(2);
+  let parsed;
+  try {
+    parsed = parseCliArgs(process.argv.slice(2));
+  } catch (error) {
+    console.error(error.message);
+    console.error(
+      'Usage: node scripts/live-check-plugin.js [--setting key=value ...] <plugin.ts> [more.ts...]',
+    );
+    process.exitCode = 2;
+    return;
+  }
+
+  const { pluginPaths, settings } = parsed;
   if (pluginPaths.length === 0) {
     console.error(
-      'Usage: node scripts/live-check-plugin.mjs <plugin.ts> [more.ts...]',
+      'Usage: node scripts/live-check-plugin.js [--setting key=value ...] <plugin.ts> [more.ts...]',
     );
     process.exitCode = 2;
     return;
@@ -480,7 +561,7 @@ async function main() {
 
   const results = [];
   for (const pluginPath of pluginPaths) {
-    results.push(await checkPlugin(pluginPath));
+    results.push(await checkPlugin(pluginPath, settings));
   }
 
   const hasFail = printReport(results);
