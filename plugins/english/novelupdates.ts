@@ -8,6 +8,9 @@ import { Plugin } from '@/types/plugin';
 // this many groups are looked up, a few at a time.
 const MAX_GROUP_LOOKUPS = 20;
 const PARALLEL_GROUP_LOOKUPS = 3;
+// Requests have no timeout of their own, so a stalled lookup must not hold back
+// the chapters for longer than this.
+const GROUP_LOOKUP_TIME_LIMIT_MS = 30000;
 
 class NovelUpdates implements Plugin.PluginBase {
   id = 'novelupdates';
@@ -145,87 +148,104 @@ class NovelUpdates implements Plugin.PluginBase {
   }
 
   /**
-   * Adds the translation group(s) to each chapter. The chapter list itself does
+   * Finds the translation group(s) of each release. The chapter list itself does
    * not name them, so a lone group is applied to every chapter; otherwise the
-   * list is requested again once per group and matched by release path. Groups
-   * are optional: when any lookup fails, no further ones are started and no
-   * chapter is labelled, so a joint release never carries only some of its
-   * groups. Past MAX_GROUP_LOOKUPS groups, chapters are labelled from the groups
-   * that were looked up.
+   * list is requested again once per group and matched by release path. When any
+   * lookup fails, no further ones are started and the whole search fails, so a
+   * joint release never carries only some of its groups. Past MAX_GROUP_LOOKUPS
+   * groups, releases are matched to the groups that were looked up.
+   */
+  private async findGroups(novelId: string, lookup: { stopped: boolean }) {
+    const groupsCheerio = await this.fetchGroupData({
+      action: 'nd_getgroupnovel',
+      mygrr: '0',
+      mypostid: novelId,
+    });
+    const groups: { id: string; name: string }[] = [];
+    groupsCheerio('div.checkbox').each((_, el) => {
+      const id = groupsCheerio(el)
+        .find('input.grp-filter-attr')
+        .attr('value')
+        ?.trim();
+      const name = groupsCheerio(el).text().replace(/\s+/g, ' ').trim();
+      if (id && name && !groups.some(group => group.id === id)) {
+        groups.push({ id, name });
+      }
+    });
+
+    if (groups.length === 1) {
+      return () => [groups[0].name];
+    }
+
+    // The app filters on the joined names, so their order must not depend on
+    // the order the site happens to list the groups in.
+    groups.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const queue = groups.slice(0, MAX_GROUP_LOOKUPS);
+    const pathsByGroup: Record<string, boolean>[] = queue.map(() => ({}));
+
+    let next = 0;
+    const lookUpGroups = async () => {
+      while (!lookup.stopped && next < queue.length) {
+        const index = next++;
+        try {
+          const releases = await this.fetchGroupData({
+            action: 'nd_getchapters',
+            mygrr: '0',
+            mygrpfilter: queue[index].id,
+            mypostid: novelId,
+          });
+          const rows = releases('li.sp_li_chp');
+          if (!rows.length && !releases('ol.sp_chp').length) {
+            throw new Error('Translation group lookup returned no list');
+          }
+          rows.each((_, el) => {
+            const path = this.getReleasePath(releases, el);
+            if (path) pathsByGroup[index][path] = true;
+          });
+        } catch (error) {
+          lookup.stopped = true;
+          throw error;
+        }
+      }
+    };
+    const lanes: Promise<void>[] = [];
+    for (let i = 0; i < PARALLEL_GROUP_LOOKUPS; i++) {
+      lanes.push(lookUpGroups());
+    }
+    await Promise.all(lanes);
+
+    return (path: string) =>
+      queue
+        .filter((_, index) => pathsByGroup[index][path])
+        .map(group => group.name)
+        .filter((name, index, all) => all.indexOf(name) === index);
+  }
+
+  /**
+   * Adds the translation group(s) to each chapter. Groups are optional: when the
+   * search fails or takes too long, no chapter is labelled.
    */
   private async addGroups(chapters: Plugin.ChapterItem[], novelId: string) {
+    const lookup = { stopped: false };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeLimit = new Promise<undefined>(resolve => {
+      timer = setTimeout(() => resolve(undefined), GROUP_LOOKUP_TIME_LIMIT_MS);
+    });
     try {
-      const groupsCheerio = await this.fetchGroupData({
-        action: 'nd_getgroupnovel',
-        mygrr: '0',
-        mypostid: novelId,
-      });
-      const groups: { id: string; name: string }[] = [];
-      groupsCheerio('div.checkbox').each((_, el) => {
-        const id = groupsCheerio(el)
-          .find('input.grp-filter-attr')
-          .attr('value')
-          ?.trim();
-        const name = groupsCheerio(el).text().replace(/\s+/g, ' ').trim();
-        if (id && name && !groups.some(group => group.id === id)) {
-          groups.push({ id, name });
-        }
-      });
-
-      if (groups.length === 1) {
-        chapters.forEach(chapter => {
-          chapter.scanlator = [groups[0].name];
-        });
-        return;
-      }
-
-      // The app filters on the joined names, so their order must not depend on
-      // the order the site happens to list the groups in.
-      groups.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-      const queue = groups.slice(0, MAX_GROUP_LOOKUPS);
-      const pathsByGroup: Record<string, boolean>[] = queue.map(() => ({}));
-
-      let next = 0;
-      let failed = false;
-      const lookUpGroups = async () => {
-        while (!failed && next < queue.length) {
-          const index = next++;
-          try {
-            const releases = await this.fetchGroupData({
-              action: 'nd_getchapters',
-              mygrr: '0',
-              mygrpfilter: queue[index].id,
-              mypostid: novelId,
-            });
-            const rows = releases('li.sp_li_chp');
-            if (!rows.length && !releases('ol.sp_chp').length) {
-              throw new Error('Translation group lookup returned no list');
-            }
-            rows.each((_, el) => {
-              const path = this.getReleasePath(releases, el);
-              if (path) pathsByGroup[index][path] = true;
-            });
-          } catch {
-            failed = true;
-          }
-        }
-      };
-      const lanes: Promise<void>[] = [];
-      for (let i = 0; i < PARALLEL_GROUP_LOOKUPS; i++) {
-        lanes.push(lookUpGroups());
-      }
-      await Promise.all(lanes);
-      if (failed) return;
-
+      const groupsOf = await Promise.race([
+        this.findGroups(novelId, lookup),
+        timeLimit,
+      ]);
+      if (!groupsOf) return;
       chapters.forEach(chapter => {
-        const names = queue
-          .filter((_, index) => pathsByGroup[index][chapter.path])
-          .map(group => group.name)
-          .filter((name, index, all) => all.indexOf(name) === index);
+        const names = groupsOf(chapter.path);
         if (names.length) chapter.scanlator = names;
       });
     } catch {
       // The chapter list is complete without groups.
+    } finally {
+      lookup.stopped = true;
+      clearTimeout(timer);
     }
   }
 

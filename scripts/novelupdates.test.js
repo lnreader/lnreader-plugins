@@ -63,16 +63,15 @@ describe('Novel Updates translation groups', () => {
   let originalLog;
   let site;
   let calls;
-  let running;
-  let peak;
+  let traffic;
 
   beforeEach(async () => {
     originalFetch = globalThis.fetch;
     originalLog = console.log;
     console.log = () => undefined; // fetchApi logs every request
     calls = [];
-    running = 0;
-    peak = 0;
+    // A request may outlive its test, so it keeps its own test's counters.
+    const current = (traffic = { running: 0, peak: 0 });
     site = { releases: [1, 2, 3, 4], groups: [], answers: {} };
     // Every request is answered here, so the tests never reach the network.
     globalThis.fetch = async (url, init) => {
@@ -82,10 +81,10 @@ describe('Novel Updates translation groups', () => {
       const key =
         form.action === 'nd_getgroupnovel' ? 'groups' : group ?? 'list';
       calls.push(key);
-      running++;
-      peak = Math.max(peak, running);
+      current.running++;
+      current.peak = Math.max(current.peak, current.running);
       await new Promise(resolve => setImmediate(resolve));
-      running--;
+      current.running--;
       if (site.answers[key]) return site.answers[key]();
       if (key === 'groups') return new Response(groupList(site.groups));
       if (key === 'list') return new Response(list(site.releases));
@@ -188,6 +187,43 @@ describe('Novel Updates translation groups', () => {
     ]);
   });
 
+  it('returns the chapters without groups when a lookup stalls', async t => {
+    site.groups = Array.from({ length: 5 }, (_, i) => ({
+      id: String(10 + i),
+      name: `Group ${i}`,
+      releases: [1 + (i % 4)],
+    }));
+    let answerLate;
+    let stalled;
+    const reached = new Promise(resolve => (stalled = resolve));
+    site.answers['10'] = () =>
+      new Promise(resolve => {
+        answerLate = () => resolve(new Response(list([1])));
+        stalled();
+      });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const result = parse();
+    await reached;
+    t.mock.timers.tick(30000);
+    const chapters = await result;
+    assertFullList(chapters);
+    answerLate();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(chapters.every(chapter => !('scanlator' in chapter)));
+  });
+
+  it('does not wait for a stalled lookup once another one failed', async () => {
+    site.groups = [
+      { id: '5', name: 'Lantern Works', releases: [1, 2] },
+      { id: '9', name: 'Paper Moon', releases: [2, 3] },
+    ];
+    site.answers['5'] = () => new Promise(() => undefined);
+    site.answers['9'] = () => new Response(CHALLENGE, { status: 403 });
+    const chapters = await parse();
+    assertFullList(chapters);
+    assert.ok(chapters.every(chapter => !('scanlator' in chapter)));
+  });
+
   it('starts no further lookups after a failed one', async () => {
     site.groups = Array.from({ length: 10 }, (_, i) => ({
       id: String(10 + i),
@@ -211,7 +247,7 @@ describe('Novel Updates translation groups', () => {
     const chapters = await parse();
     assertFullList(chapters);
     assert.equal(calls.length, 2 + 20);
-    assert.equal(peak, 3);
+    assert.equal(traffic.peak, 3);
     assert.equal(chapters.filter(chapter => chapter.scanlator).length, 20);
     assert.deepEqual(chapters[19].scanlator, ['Group 20']);
   });
