@@ -170,6 +170,15 @@ export default tseslint.config(
           ],
         },
       ],
+      'no-restricted-syntax': [
+        'warn',
+        {
+          selector:
+            'PropertyDefinition[key.name!="site"] > CallExpression[callee.object.name="storage"][callee.property.name="get"], PropertyDefinition[key.name!="site"] > :not(ArrowFunctionExpression, FunctionExpression) CallExpression[callee.object.name="storage"][callee.property.name="get"]',
+          message:
+            'Read storage.get() inside plugin methods instead of a class field initializer so runtime pluginSettings toggles take effect without restarting the app.',
+        },
+      ],
     },
     languageOptions: {
       ecmaVersion: 5,
