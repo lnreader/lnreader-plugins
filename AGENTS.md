@@ -3,7 +3,7 @@
 ## Navigation pointers
 
 - `CODING_STANDARDS.md` — coding, plugin, multisrc migration, and PR review standards (consult during review and before adding/migrating plugins).
-- `package.json` — authoritative scripts (`lint`, `format:check`, `build:compile`, `build:full`, `dev:start`, `check:plugin`, `check:sites`, `test:plugin-error`, `test:live-check`).
+- `package.json` — authoritative scripts (lint, format, build, live check, and unit tests).
 - `README.md`, `docs/quickstart.md`, `docs/docs.md`, `docs/testing.md`, `docs/plugin-template.ts` — setup, plugin API, live checker, and starter template.
 
 ## Repository map
@@ -28,4 +28,4 @@
 - **Host `@libs/*` whitelist**: `tsconfig.production.json` compiles with `"noResolve": true` (`"noCheck": true`), leaving `require("@libs/*")` calls unbundled for the Android host's `pluginManager.ts` whitelist; any new `@libs/*` module (such as `@libs/pluginError`) must either exist in the app's `packages` map or be inlined in `scripts/terser.js`.
 - **Finding multisrc plugins**: Search `plugins/multisrc/*/sources.json` by domain or ID; `plugins/<language>/` only holds generated `[generator]` files after `build:multisrc` (which strip spaces, hyphens, and dots from `sourceName`).
 - **Trailing slashes on migrated paths**: Multisrc generators such as Fictioneer produce `novelPath` values with trailing slashes (`novels/<slug>/`). Normalize leading and trailing slashes in `parseNovel` when migrating to standalone so existing library entries resolve cleanly.
-- **Validation**: Choose checks from `package.json` proportionate to the change. For standalone plugins, run `eslint`, `prettier --check`, `build:compile`, and `npm run check:plugin -- plugins/<language>/<plugin>.ts` (or `pnpm run check:plugin <path>`). In `check:plugin`, `FAIL` requires investigation while `INCONCLUSIVE` usually indicates remote site blocking or downtime. For offline unit tests, `loadPluginInstance(pluginPath, overrides?)` in `scripts/live-check-plugin.js` bundles any standalone `.ts` plugin with mocked `@libs/*` modules.
+- **Validation**: Choose checks from `package.json` proportionate to the change (for standalone plugins: `eslint`, `prettier --check`, `build:compile`, and `check:plugin`). See `docs/testing.md` for `check:plugin` invocation (`npm`/`pnpm`) and `PASS`/`FAIL`/`INCONCLUSIVE` outcomes. For offline unit tests, `loadPluginInstance(pluginPath, { overrides, settings }?)` in `scripts/live-check-plugin.js` bundles any standalone `.ts` plugin with mocked `@libs/*` modules or seeded `@libs/storage` settings.
