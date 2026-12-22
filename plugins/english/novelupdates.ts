@@ -146,11 +146,12 @@ class NovelUpdates implements Plugin.PluginBase {
 
   /**
    * Adds the translation group(s) to each chapter. The chapter list itself does
-   * not name them, so the list is requested again once per group and matched by
-   * release path. Groups are optional: when any lookup fails, no further ones are
-   * started and no chapter is labelled, so a joint release never carries only
-   * some of its groups. Past MAX_GROUP_LOOKUPS groups, chapters are labelled
-   * from the groups that were looked up.
+   * not name them, so a lone group is applied to every chapter; otherwise the
+   * list is requested again once per group and matched by release path. Groups
+   * are optional: when any lookup fails, no further ones are started and no
+   * chapter is labelled, so a joint release never carries only some of its
+   * groups. Past MAX_GROUP_LOOKUPS groups, chapters are labelled from the groups
+   * that were looked up.
    */
   private async addGroups(chapters: Plugin.ChapterItem[], novelId: string) {
     try {
