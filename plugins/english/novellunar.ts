@@ -229,7 +229,7 @@ class NovellunarPlugin implements Plugin.PluginBase {
   name = 'Novellunar';
   icon = 'src/en/novellunar/icon.png';
   site = SITE;
-  version = '1.1.0';
+  version = '1.1.1';
 
   filters = {
     sort: {
@@ -322,7 +322,8 @@ class NovellunarPlugin implements Plugin.PluginBase {
     url: string,
     options?: CheckResponseOptions,
   ): Promise<{ text: string; status: number }> {
-    const r = await fetchApi(url);
+    // /api/novels/search returns HTTP 401 without a same-origin Referer.
+    const r = await fetchApi(url, { headers: { Referer: SITE } });
     checkResponse(r, options);
     const text = await r.text();
     assertNoChallenge(text, url, r.url);

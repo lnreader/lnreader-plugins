@@ -28,6 +28,12 @@ You can check multiple plugins in one run:
 npm run check:plugin -- plugins/english/yourPlugin.ts plugins/english/anotherPlugin.ts
 ```
 
+To exercise `pluginSettings` stored via `@libs/storage`, pass one or more `--setting key=value` flags (`true`/`false` are coerced to booleans; other values remain strings):
+
+```sh
+npm run check:plugin -- --setting hideLocked=true plugins/english/yourPlugin.ts
+```
+
 Each step reports one of three outcomes:
 
 - **PASS** — got a plausible result (non-empty novel list, a chapter body over ~200 characters,
