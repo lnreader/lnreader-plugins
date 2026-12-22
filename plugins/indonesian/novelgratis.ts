@@ -1,5 +1,6 @@
 import { CheerioAPI, load as parseHTML } from 'cheerio';
-import { fetchApi } from '@libs/fetch';
+import { fetchApi, fetchViaWebview } from '@libs/fetch';
+import { sanitizeContent } from '@libs/sanitize';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
 import { Filters, FilterTypes } from '@libs/filterInputs';
@@ -8,11 +9,18 @@ import {
   assertNoChallenge,
   checkResponse,
   createPluginError,
+  isChallengeHtml,
   type PluginErrorCode,
 } from '@libs/pluginError';
 
 const SITE = 'https://novelgratis.com';
 const PER_PAGE = 100;
+
+// Cloudflare treats the app's default WebView UA more harshly than a
+// regular Chrome Android UA, so the hidden WebView presents the latter.
+const WEBVIEW_USER_AGENT =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
 const collapse = (text: string) => text.replace(/\s+/g, ' ').trim();
 
@@ -26,114 +34,12 @@ const toDate = (text: string): string | undefined => {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 };
 
-/** Chapter bodies are a plain article; keep the markup, drop wrappers. */
-const cleanChapterHtml = (html: string, baseUrl: string): string => {
-  const $ = parseHTML(html);
-  const content = $('body').length ? $('body') : $.root();
-
-  content.find('script, style, ins, noscript, iframe').remove();
-
-  content.find('img').each((_, el) => {
-    const img = $(el);
-    const src = img.attr('src');
-    if (!src?.trim()) {
-      img.remove();
-      return;
-    }
-    if (src.startsWith('data:')) return;
-    try {
-      img.attr(
-        'src',
-        new URL(src.startsWith('//') ? `https:${src}` : src, baseUrl).href,
-      );
-    } catch {
-      // Leave unparsable sources untouched instead of dropping the image.
-    }
-  });
-
-  content.find('*').each((_, el) => {
-    for (const name of Object.keys(el.attribs || {})) {
-      if (/^on/i.test(name)) $(el).removeAttr(name);
-    }
-  });
-
-  return content.html()?.trim() ?? '';
-};
-
 class NovelGratisPlugin implements Plugin.PluginBase {
   id = 'novelgratis';
   name = 'NovelGratis';
-  icon = 'src/id/novelgratis/icon.png';
+  icon = 'src/id/novelgratis/icon.png?v=4';
   site = `${SITE}/`;
-  version = '1.0.0';
-
-  filters = {
-    sort: {
-      label: 'Sort',
-      value: '',
-      type: FilterTypes.Picker,
-      options: [
-        { label: 'Latest', value: '' },
-        { label: 'Rating', value: 'rating' },
-        { label: 'Most chapters', value: 'chapters' },
-        { label: 'Title A-Z', value: 'title' },
-      ],
-    },
-    status: {
-      label: 'Status',
-      value: '',
-      type: FilterTypes.Picker,
-      options: [
-        { label: 'All', value: '' },
-        { label: 'Ongoing', value: 'OnGoing' },
-        { label: 'Completed', value: 'Completed' },
-      ],
-    },
-    genre: {
-      label: 'Genre',
-      value: '',
-      type: FilterTypes.Picker,
-      options: [
-        { label: 'All', value: '' },
-        { label: 'Action', value: 'action' },
-        { label: 'Adventure', value: 'adventure' },
-        { label: 'Comedy', value: 'comedy' },
-        { label: 'Cooking', value: 'cooking' },
-        { label: 'Drama', value: 'drama' },
-        { label: 'Ecchi', value: 'ecchi' },
-        { label: 'Fanfiction', value: 'fanfiction' },
-        { label: 'Fantasy', value: 'fantasy' },
-        { label: 'Gender Bender', value: 'gender-bender' },
-        { label: 'Harem', value: 'harem' },
-        { label: 'Historical', value: 'historical' },
-        { label: 'Horror', value: 'horror' },
-        { label: 'Isekai', value: 'isekai' },
-        { label: 'Josei', value: 'josei' },
-        { label: 'Magic', value: 'magic' },
-        { label: 'Martial Arts', value: 'martial-arts' },
-        { label: 'Mature', value: 'mature' },
-        { label: 'Mecha', value: 'mecha' },
-        { label: 'Music', value: 'musik' },
-        { label: 'Mystery', value: 'mystery' },
-        { label: 'One shot', value: 'one-shot' },
-        { label: 'Psychological', value: 'psychological' },
-        { label: 'Reverse Harem', value: 'reverse-harem' },
-        { label: 'Romance', value: 'romance' },
-        { label: 'School Life', value: 'school-life' },
-        { label: 'Sci-fi', value: 'sci-fi' },
-        { label: 'Seinen', value: 'seinen' },
-        { label: 'Shoujo', value: 'shoujo' },
-        { label: 'Shounen', value: 'shounen' },
-        { label: 'Slice of Life', value: 'slice-of-life' },
-        { label: 'Sports', value: 'sports' },
-        { label: 'Supernatural', value: 'supernatural' },
-        { label: 'Tragedy', value: 'tragedy' },
-        { label: 'Wuxia', value: 'wuxia' },
-        { label: 'Xianxia', value: 'xianxia' },
-        { label: 'Xuanhuan', value: 'xuanhuan' },
-      ],
-    },
-  } satisfies Filters;
+  version = '1.0.2';
 
   private async fetchHtml(
     url: string,
@@ -141,15 +47,47 @@ class NovelGratisPlugin implements Plugin.PluginBase {
   ): Promise<string> {
     // The site intermittently answers 503 "Sedang Sibuk" under load.
     for (let attempt = 1; ; attempt++) {
-      const response = await fetchApi(url);
-      const html = await response.text();
-      if (response.status === 503 && attempt < 2) {
-        await new Promise(resolve => setTimeout(resolve, 1200));
-        continue;
+      try {
+        const res = await fetchApi(url);
+        const html = await res.text();
+        if (res.status === 503 && attempt < 2) {
+          await new Promise(resolve => setTimeout(resolve, 1200));
+          continue;
+        }
+        assertNoChallenge(html, url, res.url);
+        checkResponse(res, options);
+        return html;
+      } catch (error) {
+        const code = (error as { code?: PluginErrorCode }).code;
+        if (code === PluginError.Captcha || code === PluginError.Cloudflare) {
+          const html = await this.fetchViaWebview(url);
+          if (html) {
+            assertNoChallenge(html, url, url);
+            return html;
+          }
+        }
+        throw error;
       }
-      assertNoChallenge(html, url, response.url);
-      checkResponse(response, options);
-      return html;
+    }
+  }
+
+  /**
+   * The hidden WebView never completes an interactive challenge on its own;
+   * once the user passes it once, the app shares those cookies with fetchApi.
+   */
+  private async fetchViaWebview(url: string): Promise<string | undefined> {
+    try {
+      const result = await fetchViaWebview(url, {
+        waitForSelector:
+          'article.reader-fallback, .novel-detail-info, .chapter-list, .novel-grid',
+        timeoutMs: 45000,
+        settleMs: 2500,
+        userAgent: WEBVIEW_USER_AGENT,
+      });
+      if (result.html && !isChallengeHtml(result.html)) return result.html;
+      return undefined;
+    } catch {
+      return undefined;
     }
   }
 
@@ -248,8 +186,8 @@ class NovelGratisPlugin implements Plugin.PluginBase {
       status,
       rating: Number.isFinite(rating) && rating > 0 ? rating : undefined,
       info: [
-        { label: 'Chapters', value: total ? String(total) : '' },
-        { label: 'Released', value: release || '' },
+        { label: 'Chapter', value: total ? String(total) : '' },
+        { label: 'Rilis', value: release || '' },
       ].filter(item => item.value),
       chapters: await this.fetchChapters(slug, total, $),
     };
@@ -309,18 +247,17 @@ class NovelGratisPlugin implements Plugin.PluginBase {
       notFoundCode: PluginError.ChapterNotFound,
     });
     const $ = parseHTML(html);
-    const article = $('article.reader-fallback').first();
+    const content = $('article.reader-fallback').first();
 
-    if (!article.length) {
-      throw createPluginError(PluginError.EmptyContent, { url });
-    }
-    // Placeholder pages exist for chapters that have no text yet.
-    if (/Konten chapter ini belum tersedia/i.test(article.text())) {
+    if (!content.length) {
       throw createPluginError(PluginError.EmptyContent, { url });
     }
 
-    const chapterText = cleanChapterHtml(article.html() ?? '', url);
-    if (!chapterText) {
+    const chapterText = sanitizeContent($, content, { baseUrl: url });
+    if (
+      !chapterText ||
+      /Konten chapter ini belum tersedia/i.test(chapterText)
+    ) {
       throw createPluginError(PluginError.EmptyContent, { url });
     }
     return chapterText;
@@ -341,6 +278,74 @@ class NovelGratisPlugin implements Plugin.PluginBase {
     if (path.startsWith('http')) return path;
     return `${SITE}/${path.replace(/^\/+/, '')}`;
   };
+
+  filters = {
+    sort: {
+      label: 'Urutkan',
+      value: '',
+      type: FilterTypes.Picker,
+      options: [
+        { label: 'Terbaru', value: '' },
+        { label: 'Rating', value: 'rating' },
+        { label: 'Chapter Terbanyak', value: 'chapters' },
+        { label: 'Judul A-Z', value: 'title' },
+      ],
+    },
+    status: {
+      label: 'Status',
+      value: '',
+      type: FilterTypes.Picker,
+      options: [
+        { label: 'Semua', value: '' },
+        { label: 'Ongoing', value: 'OnGoing' },
+        { label: 'Tamat', value: 'Completed' },
+      ],
+    },
+    genre: {
+      label: 'Genre',
+      value: '',
+      type: FilterTypes.Picker,
+      options: [
+        { label: 'Semua', value: '' },
+        { label: 'Action', value: 'action' },
+        { label: 'Adventure', value: 'adventure' },
+        { label: 'Comedy', value: 'comedy' },
+        { label: 'Cooking', value: 'cooking' },
+        { label: 'Drama', value: 'drama' },
+        { label: 'Ecchi', value: 'ecchi' },
+        { label: 'Fanfiction', value: 'fanfiction' },
+        { label: 'Fantasy', value: 'fantasy' },
+        { label: 'Gender Bender', value: 'gender-bender' },
+        { label: 'Harem', value: 'harem' },
+        { label: 'Historical', value: 'historical' },
+        { label: 'Horror', value: 'horror' },
+        { label: 'Isekai', value: 'isekai' },
+        { label: 'Josei', value: 'josei' },
+        { label: 'Magic', value: 'magic' },
+        { label: 'Martial Arts', value: 'martial-arts' },
+        { label: 'Mature', value: 'mature' },
+        { label: 'Mecha', value: 'mecha' },
+        { label: 'Musik', value: 'musik' },
+        { label: 'Mystery', value: 'mystery' },
+        { label: 'One shot', value: 'one-shot' },
+        { label: 'Psychological', value: 'psychological' },
+        { label: 'Reverse Harem', value: 'reverse-harem' },
+        { label: 'Romance', value: 'romance' },
+        { label: 'School Life', value: 'school-life' },
+        { label: 'Sci-fi', value: 'sci-fi' },
+        { label: 'Seinen', value: 'seinen' },
+        { label: 'Shoujo', value: 'shoujo' },
+        { label: 'Shounen', value: 'shounen' },
+        { label: 'Slice of Life', value: 'slice-of-life' },
+        { label: 'Sports', value: 'sports' },
+        { label: 'Supernatural', value: 'supernatural' },
+        { label: 'Tragedy', value: 'tragedy' },
+        { label: 'Wuxia', value: 'wuxia' },
+        { label: 'Xianxia', value: 'xianxia' },
+        { label: 'Xuanhuan', value: 'xuanhuan' },
+      ],
+    },
+  } satisfies Filters;
 }
 
 export default new NovelGratisPlugin();
