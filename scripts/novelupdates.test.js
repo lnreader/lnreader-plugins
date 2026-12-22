@@ -157,7 +157,23 @@ describe('Novel Updates translation groups', () => {
     });
   }
 
-  it('stops after a failed group lookup and keeps the labels it has', async () => {
+  for (const [name, answer] of Object.entries({
+    'is blocked': () => new Response(CHALLENGE, { status: 403 }),
+    'answers 0': () => new Response('0'),
+  })) {
+    it(`labels no chapter when one group of a joint release ${name}`, async () => {
+      site.groups = [
+        { id: '5', name: 'Lantern Works', releases: [1, 2] },
+        { id: '9', name: 'Paper Moon', releases: [2, 3] },
+      ];
+      site.answers['9'] = answer;
+      const chapters = await parse();
+      assertFullList(chapters);
+      assert.ok(chapters.every(chapter => !('scanlator' in chapter)));
+    });
+  }
+
+  it('starts no further lookups after a failed one', async () => {
     site.groups = Array.from({ length: 10 }, (_, i) => ({
       id: String(10 + i),
       name: `Group ${i}`,
@@ -166,8 +182,7 @@ describe('Novel Updates translation groups', () => {
     site.answers['11'] = () => new Response(CHALLENGE, { status: 403 });
     const chapters = await parse();
     assertFullList(chapters);
-    assert.equal(chapters[0].scanlator[0], 'Group 0');
-    assert.equal(chapters[1].scanlator, undefined);
+    assert.ok(chapters.every(chapter => !('scanlator' in chapter)));
     assert.ok(calls.length < 2 + 10, `${calls.length} requests`);
   });
 

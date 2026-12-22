@@ -138,7 +138,7 @@ class NovelUpdates implements Plugin.PluginBase {
   private async fetchGroupData(fields: Record<string, string>) {
     const { response, html } = await this.postAjax(fields);
     this.assertNotBlocked(response, html, 'on the translation groups');
-    if (!response.ok) {
+    if (!response.ok || html.trim() === '0') {
       throw new Error('Translation group lookup failed: ' + response.status);
     }
     return parseHTML(html);
@@ -147,8 +147,10 @@ class NovelUpdates implements Plugin.PluginBase {
   /**
    * Adds the translation group(s) to each chapter. The chapter list itself does
    * not name them, so the list is requested again once per group and matched by
-   * release path. Groups are optional: when a lookup fails, no further ones are
-   * started and the chapters it would have labelled stay without a group.
+   * release path. Groups are optional: when any lookup fails, no further ones are
+   * started and no chapter is labelled, so a joint release never carries only
+   * some of its groups. Past MAX_GROUP_LOOKUPS groups, chapters are labelled
+   * from the groups that were looked up.
    */
   private async addGroups(chapters: Plugin.ChapterItem[], novelId: string) {
     try {
@@ -208,6 +210,7 @@ class NovelUpdates implements Plugin.PluginBase {
         lanes.push(lookUpGroups());
       }
       await Promise.all(lanes);
+      if (failed) return;
 
       chapters.forEach(chapter => {
         const names = queue
