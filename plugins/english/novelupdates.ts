@@ -196,7 +196,11 @@ class NovelUpdates implements Plugin.PluginBase {
               mygrpfilter: queue[index].id,
               mypostid: novelId,
             });
-            releases('li.sp_li_chp').each((_, el) => {
+            const rows = releases('li.sp_li_chp');
+            if (!rows.length && !releases('ol.sp_chp').length) {
+              throw new Error('Translation group lookup returned no list');
+            }
+            rows.each((_, el) => {
               const path = this.getReleasePath(releases, el);
               if (path) pathsByGroup[index][path] = true;
             });

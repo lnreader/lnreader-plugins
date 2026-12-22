@@ -160,6 +160,8 @@ describe('Novel Updates translation groups', () => {
   for (const [name, answer] of Object.entries({
     'is blocked': () => new Response(CHALLENGE, { status: 403 }),
     'answers 0': () => new Response('0'),
+    'answers an empty body': () => new Response(''),
+    'answers a page without a list': () => new Response('<p>Error</p>'),
   })) {
     it(`labels no chapter when one group of a joint release ${name}`, async () => {
       site.groups = [
@@ -172,6 +174,19 @@ describe('Novel Updates translation groups', () => {
       assert.ok(chapters.every(chapter => !('scanlator' in chapter)));
     });
   }
+
+  it('keeps the other labels when one group has an empty list', async () => {
+    site.groups = [
+      { id: '5', name: 'Lantern Works', releases: [1, 2] },
+      { id: '9', name: 'Paper Moon', releases: [] },
+    ];
+    assert.deepEqual(labels(await parse()), [
+      'Lantern Works',
+      'Lantern Works',
+      undefined,
+      undefined,
+    ]);
+  });
 
   it('starts no further lookups after a failed one', async () => {
     site.groups = Array.from({ length: 10 }, (_, i) => ({
