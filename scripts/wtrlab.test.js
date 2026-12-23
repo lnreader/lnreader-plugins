@@ -311,6 +311,7 @@ describe('WTR-LAB chapter loading', () => {
   });
 
   it('asks who is signed in once, not before every chapter', async () => {
+    storage.set('showModeNotice', true);
     handler = url =>
       url.includes('/api/reader/get')
         ? json(inline(['Line.']))
@@ -330,6 +331,49 @@ describe('WTR-LAB chapter loading', () => {
     await plugin.parseChapter(CHAPTER_PATH);
     assert.equal(waits.length, 1);
     assert.ok(waits[0] > 0 && waits[0] <= 1000);
+  });
+
+  describe('translation details notice', () => {
+    beforeEach(() => {
+      // AI refuses a signed-out reader, so the chapter falls back to Web.
+      handler = (url, init) => {
+        if (!url.includes('/api/reader/get')) return json({ user: null });
+        return JSON.parse(init.body).translate === 'ai'
+          ? json({ success: false, error: 'You are not logged in!' })
+          : json(inline(['Web text.']));
+      };
+    });
+
+    const CHAPTER_ONLY = '<h3>Chapter 1</h3><p>Web text.</p>';
+
+    it('is off by default, leaving only the chapter', async () => {
+      assert.equal(plugin.pluginSettings.showModeNotice.value, false);
+      assert.equal(await plugin.parseChapter(CHAPTER_PATH), CHAPTER_ONLY);
+      assert.equal(count('/api/auth/get-session'), 0);
+    });
+
+    it('shows the translation used and the skipped one when on', async () => {
+      storage.set('showModeNotice', true);
+      const html = await plugin.parseChapter(CHAPTER_PATH);
+      assert.match(html, /Translation: web — NOT signed in/);
+      assert.match(html, /Skipped: "ai": You are not logged in!/);
+      assert.match(html, /<p>Web text\.<\/p>/);
+    });
+
+    it('shows only the chapter when turned off', async () => {
+      storage.set('showModeNotice', false);
+      assert.equal(await plugin.parseChapter(CHAPTER_PATH), CHAPTER_ONLY);
+    });
+
+    it('still explains a chapter no translation could load', async () => {
+      storage.set('fallbackToWeb', false);
+      await assert.rejects(
+        () => plugin.parseChapter(CHAPTER_PATH),
+        err =>
+          /could be loaded \[NOT signed in/.test(err.message) &&
+          err.message.includes('"ai": You are not logged in!'),
+      );
+    });
   });
 
   describe('encrypted chapters', () => {
