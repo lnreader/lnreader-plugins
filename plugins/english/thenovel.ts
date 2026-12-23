@@ -159,10 +159,22 @@ const cleanChapter = (content: string): string => {
         .join('');
   const $ = parseHTML(html, null, false);
   $(
-    'script, style, iframe, noscript, ins, button, form, [data-ad-slot]',
+    'script, style, iframe, noscript, ins, button, form, object, embed, svg, math, link, meta, base, template, [data-ad-slot]',
   ).remove();
   $('a').each((_, link) => {
     $(link).replaceWith($(link).contents());
+  });
+  // The text is shown as HTML, so no attribute that could run script survives.
+  $('*').each((_, element) => {
+    const node = $(element);
+    Object.keys(node.attr() || {}).forEach(name => {
+      const isImageAttribute =
+        node.is('img') &&
+        (name === 'alt' ||
+          (name === 'src' &&
+            /^(https?:\/\/|\/|data:image\/)/i.test(node.attr(name)!)));
+      if (!isImageAttribute) node.removeAttr(name);
+    });
   });
   const readable = $.root().text().trim() || $('img').length;
   return readable ? $.html().trim() : '';

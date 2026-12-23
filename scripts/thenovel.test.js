@@ -272,6 +272,21 @@ describe('TheNovel chapter', () => {
     );
   });
 
+  it('strips anything in the chapter HTML that could run script', async () => {
+    respond = () => ({
+      body: chapterPage(
+        '<p onclick="steal()" style="x">Story</p>' +
+          '<img src="https://example.com/a.png" alt="map" onerror="steal()">' +
+          '<img src="javascript:steal()">' +
+          '<svg onload="steal()"></svg><object data="x.swf"></object>',
+      ),
+    });
+    assert.equal(
+      await plugin.parseChapter('novel/a-novel/chapter/1'),
+      '<p>Story</p><img src="https://example.com/a.png" alt="map"><img>',
+    );
+  });
+
   it('turns plain text into paragraphs', async () => {
     respond = () => ({ body: chapterPage('One.\n\nTwo.') });
     assert.equal(
