@@ -161,6 +161,7 @@ describe('TheNovel novel', () => {
     });
     const novel = await plugin.parseNovel('novel/a-novel');
     assert.equal(requests.length, 1);
+    assert.equal(novel.totalPages, 1);
     assert.equal(novel.name, 'A Novel');
     assert.equal(novel.summary, 'About a {brace} and a "quote".');
     assert.equal(novel.status, 'Completed');
@@ -175,38 +176,60 @@ describe('TheNovel novel', () => {
     assert.ok(Math.abs(age - 27 * 86400000) < 60000);
   });
 
-  it('collects every list page in order, without duplicates', async () => {
-    const pages = {
-      1: [
-        chapter(0, 'Chapter 0'),
-        chapter(1, 'Chapter 0'),
-        chapter(2, 'Chapter 1'),
-      ],
-      2: [chapter(2, 'Chapter 1'), chapter(3, '')],
-    };
+  it('lists a long novel one page at a time, within the site rate limit', async () => {
+    // Seen on the live site: 200 chapters per list page at most, and HTTP 429
+    // after about 28 requests in a row.
     respond = url => {
-      const match = url.match(/api\/novel\/9\/chapters\?page=(\d)/);
+      if (requests.length > 28) return { status: 429, body: '' };
+      const match = url.match(/api\/novel\/9\/chapters\?page=(\d+)/);
       if (!match) {
         return {
           body: novelPage({
-            chapterCount: 4,
-            groupedChapters: [chapter(3, '')],
+            chapterCount: 12806,
+            groupedChapters: [chapter(12806, '')],
           }),
         };
       }
-      return {
-        body: JSON.stringify({ chapters: pages[match[1]], totalPages: 2 }),
-      };
+      const first = (match[1] - 1) * 200 + 1;
+      const chapters = [];
+      for (let n = first; n < first + 200 && n <= 12806; n++) {
+        chapters.push(chapter(n, ''));
+      }
+      return { body: JSON.stringify({ chapters, totalPages: 65 }) };
     };
     const novel = await plugin.parseNovel('novel/a-novel');
-    assert.equal(requests.length, 3);
+    assert.equal(novel.totalPages, 65);
+    assert.equal(novel.chapters.length, 200);
+    assert.equal(novel.chapters[0].chapterNumber, 1);
+    const last = await plugin.parsePage('novel/a-novel', '65');
+    assert.equal(last.chapters.length, 6);
+    assert.deepEqual(last.chapters[5], {
+      name: 'Chapter 12806',
+      path: 'novel/a-novel/chapter/12806',
+      chapterNumber: 12806,
+      releaseTime: undefined,
+    });
+  });
+
+  it('orders a list page by number, without duplicates', async () => {
+    respond = url => ({
+      body: url.includes('/api/')
+        ? JSON.stringify({
+            chapters: [
+              chapter(1, 'Chapter 0'),
+              chapter(0, 'Chapter 0'),
+              chapter(1, 'Chapter 0'),
+            ],
+            totalPages: 1,
+          })
+        : novelPage({ chapterCount: 60, groupedChapters: [] }),
+    });
+    const novel = await plugin.parseNovel('novel/a-novel');
     assert.deepEqual(
       novel.chapters.map(c => [c.chapterNumber, c.name]),
       [
         [0, 'Chapter 0'],
         [1, 'Chapter 0'],
-        [2, 'Chapter 1'],
-        [3, 'Chapter 3'],
       ],
     );
   });

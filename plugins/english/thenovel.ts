@@ -15,7 +15,8 @@ import { Plugin } from '@/types/plugin';
  * thenovel.net is a Next.js App Router site. Pages carry their data in the
  * `self.__next_f.push` (React Server Components) stream, so that is what gets
  * parsed. The novel page only holds the newest ~50 chapters; longer lists come
- * from the same JSON endpoint the site's own chapter list uses. Chapter pages
+ * from the same JSON endpoint the site's own chapter list uses, one page at a
+ * time because the site rate limits long runs of requests. Chapter pages
  * sit behind a Cloudflare check that readers pass in WebView.
  */
 const BROWSE_PAGE_SIZE = 28;
@@ -167,7 +168,7 @@ const cleanChapter = (content: string): string => {
   return readable ? $.html().trim() : '';
 };
 
-class TheNovelPlugin implements Plugin.PluginBase {
+class TheNovelPlugin implements Plugin.PagePlugin {
   id = 'thenovel';
   name = 'TheNovel';
   icon = 'src/en/thenovel/icon.png';
@@ -244,12 +245,29 @@ class TheNovelPlugin implements Plugin.PluginBase {
     return this.browse([`q=${encodeURIComponent(searchTerm.trim())}`], pageNo);
   }
 
-  private async allChapters(novel: SiteNovel): Promise<SiteChapter[]> {
-    const shown = novel.groupedChapters;
-    if (shown.length >= novel.chapterCount) return shown;
-    let chapters: SiteChapter[] = [];
+  private async readNovel(novelPath: string) {
+    const data = readFlightData(await this.fetchText(novelPath));
+    const site = readValue<SiteNovel>(data, 'novel');
+    if (
+      !site?.id ||
+      !site.title ||
+      typeof site.chapterCount !== 'number' ||
+      !Array.isArray(site.groupedChapters)
+    ) {
+      throw this.unexpected(novelPath);
+    }
+    return { data, site };
+  }
+
+  /** One page of the chapter list, oldest first. */
+  private async chapterList(
+    novelPath: string,
+    novel: SiteNovel,
+    page: number,
+  ): Promise<{ chapters: Plugin.ChapterItem[]; totalPages: number }> {
+    let list = novel.groupedChapters;
     let totalPages = 1;
-    for (let page = 1; page <= totalPages; page++) {
+    if (list.length < novel.chapterCount) {
       const path = `api/novel/${novel.id}/chapters?page=${page}&limit=${CHAPTER_PAGE_SIZE}&sort=asc`;
       const body = await this.fetchText(path);
       let json: { chapters?: SiteChapter[]; totalPages?: number };
@@ -261,25 +279,32 @@ class TheNovelPlugin implements Plugin.PluginBase {
       if (!json.chapters?.length || !json.totalPages) {
         throw this.unexpected(path);
       }
-      chapters = chapters.concat(json.chapters);
+      list = json.chapters;
       totalPages = json.totalPages;
     }
-    return chapters;
+
+    const byNumber: Record<number, SiteChapter> = {};
+    list.forEach(chapter => {
+      byNumber[chapter.chapterNumber] = chapter;
+    });
+    const chapters = Object.keys(byNumber)
+      .map(Number)
+      .sort((a, b) => a - b)
+      .map(number => ({
+        name: collapse(byNumber[number].canonicalTitle) || `Chapter ${number}`,
+        path: `${novelPath}/chapter/${number}`,
+        chapterNumber: number,
+        releaseTime: releaseTime(byNumber[number].releases?.[0]?.publishedAt),
+      }));
+    return { chapters, totalPages };
   }
 
-  async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
-    const data = readFlightData(await this.fetchText(novelPath));
-    const site = readValue<SiteNovel>(data, 'novel');
-    if (
-      !site?.id ||
-      !site.title ||
-      typeof site.chapterCount !== 'number' ||
-      !Array.isArray(site.groupedChapters)
-    ) {
-      throw this.unexpected(novelPath);
-    }
-
-    const novel: Plugin.SourceNovel = {
+  async parseNovel(
+    novelPath: string,
+  ): Promise<Plugin.SourceNovel & { totalPages: number }> {
+    const { data, site } = await this.readNovel(novelPath);
+    const { chapters, totalPages } = await this.chapterList(novelPath, site, 1);
+    return {
       path: novelPath,
       name: collapse(site.title),
       cover: this.cover(site.cover),
@@ -292,22 +317,18 @@ class TheNovelPlugin implements Plugin.PluginBase {
           completed: NovelStatus.Completed,
           hiatus: NovelStatus.OnHiatus,
         }[site.status || ''] || NovelStatus.Unknown,
+      chapters,
+      totalPages,
     };
+  }
 
-    const byNumber: Record<number, SiteChapter> = {};
-    (await this.allChapters(site)).forEach(chapter => {
-      byNumber[chapter.chapterNumber] = chapter;
-    });
-    novel.chapters = Object.keys(byNumber)
-      .map(Number)
-      .sort((a, b) => a - b)
-      .map(number => ({
-        name: collapse(byNumber[number].canonicalTitle) || `Chapter ${number}`,
-        path: `${novelPath}/chapter/${number}`,
-        chapterNumber: number,
-        releaseTime: releaseTime(byNumber[number].releases?.[0]?.publishedAt),
-      }));
-    return novel;
+  async parsePage(
+    novelPath: string,
+    page: string,
+  ): Promise<Plugin.SourcePage> {
+    const { site } = await this.readNovel(novelPath);
+    const { chapters } = await this.chapterList(novelPath, site, +page);
+    return { chapters };
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
