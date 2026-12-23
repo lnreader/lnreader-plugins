@@ -49,7 +49,7 @@ class FuckNovelpia implements Plugin.PluginBase {
   // "Blocked" 429 page, or a Cloudflare challenge) whose bodies contain no
   // reader markup. Parsing those silently produced empty chapters/novel lists
   // (issue #2540). Throw PluginError instead. Lists and chapters wait out a 429
-  // once; novel pages do not, see fetchHtml.
+  // once; novel pages do not, see parseNovel.
   //
   // Do not override User-Agent. fetchApi already sends the app's configured
   // agent, the same one WebView uses when the reader solves Cloudflare.
