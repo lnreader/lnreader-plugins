@@ -484,3 +484,58 @@ test('a page with none of the expected content is refused everywhere', async () 
   await assert.rejects(plugin.parsePage('fiction/1', '1'), unreadable);
   await assert.rejects(plugin.parseChapter('fiction/1'), unreadable);
 });
+
+const summaries = {
+  legacy: body =>
+    `<div class="description">
+      <input type="checkbox" id="showMore">
+      <div class="hidden-content">${body}</div>
+      <label for="showMore">Show more</label></div>`,
+  redesign: body => `<div data-rr-show-more-content="true">${body}</div>`,
+};
+const containers = {
+  legacy: /<div class="description">.*?<\/div><\/div>/,
+  redesign: /<div data-rr-show-more-content="true">.*?<\/div>/,
+};
+
+for (const [design, page] of Object.entries(pages)) {
+  test(`${design} design: a summary with nested divs is kept whole`, async () => {
+    for (const [body, summary] of [
+      [
+        '<p>Intro.</p><div><div>Spoiler.</div></div><p>Rest.</p>',
+        'Intro.\n\nSpoiler.Rest.',
+      ],
+      ['<div></div><p>Rest.</p>', 'Rest.'],
+    ]) {
+      const html = page.novel.replace(containers[design], () =>
+        summaries[design](body),
+      );
+      assert.notEqual(html, page.novel);
+      const novel = await pluginFor(html).parseNovel('fiction/1');
+      assert.equal(novel.summary, summary);
+    }
+  });
+
+  test(`${design} design: a chapter needs text or an image`, async () => {
+    const hidden = '<style>\n  .x1{\n  display: none;\n  }</style>';
+    const chapter = body =>
+      pluginFor(
+        hidden + page.chapter.replace('<p>Text.</p>', body),
+      ).parseChapter('fiction/1');
+    for (const body of [
+      '',
+      ' <p> &nbsp; </p><div><br></div> ',
+      '<p class="x1">Stolen from Royal Road.</p>',
+    ]) {
+      await assert.rejects(chapter(body), error => {
+        assert.equal(error.code, unreadable.code);
+        assert.match(error.message, /chapter text/);
+        return true;
+      });
+    }
+    assert.match(
+      await chapter('<p><img src="/map.png"></p>'),
+      /<img src="\/map\.png">/,
+    );
+  });
+}

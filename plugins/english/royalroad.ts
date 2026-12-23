@@ -155,6 +155,7 @@ class RoyalRoad implements Plugin.PluginBase {
     // that comes just before them.
     let statusIsNext = false;
     let summaryIsNext = false;
+    let summaryDepth = 0;
 
     const nameParts: string[] = [];
     const summaryParts: string[] = [];
@@ -163,6 +164,19 @@ class RoyalRoad implements Plugin.PluginBase {
 
     const parser = new Parser({
       onopentag(name, attribs) {
+        if (state === ParsingState.InDescription) {
+          if (name === 'div') {
+            // The legacy design puts "Show more" controls after this box.
+            summaryDepth =
+              attribs['class'] === 'hidden-content' ? 1 : summaryDepth + 1;
+          } else if (name === 'br') {
+            summaryParts.push('\n\n');
+          } else if (name === 'hr') {
+            summaryParts.push('\n\n---\n\n');
+          }
+          return;
+        }
+
         switch (name) {
           case 'h1':
             state = ParsingState.InTitle;
@@ -187,16 +201,7 @@ class RoyalRoad implements Plugin.PluginBase {
             ) {
               summaryIsNext = false;
               state = ParsingState.InDescription;
-            }
-            break;
-          case 'hr':
-            if (state === ParsingState.InDescription) {
-              summaryParts.push('\n\n---\n\n');
-            }
-            break;
-          case 'br':
-            if (state === ParsingState.InDescription) {
-              summaryParts.push('\n\n');
+              summaryDepth = 1;
             }
             break;
           case 'span':
@@ -288,7 +293,7 @@ class RoyalRoad implements Plugin.PluginBase {
             }
             break;
           case 'div':
-            if (state === ParsingState.InDescription) {
+            if (state === ParsingState.InDescription && --summaryDepth === 0) {
               novel.summary = summaryParts
                 .join('')
                 .replace(/&nbsp;/g, ' ')
@@ -415,6 +420,7 @@ class RoyalRoad implements Plugin.PluginBase {
     const beforeNotesParts: string[] = [];
     const afterNotesParts: string[] = [];
     let isBeforeChapter = true;
+    let chapterHasContent = false;
 
     const match = html.match(/<style>\n\s+.(.+?){[^{]+?display: none;/);
     const hiddenClass = match?.[1]?.trim();
@@ -481,6 +487,7 @@ class RoyalRoad implements Plugin.PluginBase {
           tag += '>';
 
           if (state === ParsingState.InChapter) {
+            if (name === 'img') chapterHasContent = true;
             chapterHtmlParts.push(tag);
           } else {
             notesHtmlParts.push(tag);
@@ -490,6 +497,7 @@ class RoyalRoad implements Plugin.PluginBase {
       ontext(text) {
         switch (state) {
           case ParsingState.InChapter:
+            if (text.trim()) chapterHasContent = true;
             chapterHtmlParts.push(escapeHtml(text));
             break;
           case ParsingState.InNote:
@@ -554,7 +562,7 @@ class RoyalRoad implements Plugin.PluginBase {
     parser.write(html);
     parser.end();
 
-    if (!chapterHtmlParts.length) throw unreadablePage('chapter text');
+    if (!chapterHasContent) throw unreadablePage('chapter text');
 
     return [
       beforeNotesParts.length > 0 ? beforeNotesParts.join('') : null,
