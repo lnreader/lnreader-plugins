@@ -167,8 +167,12 @@ class RoyalRoad implements Plugin.PluginBase {
         if (state === ParsingState.InDescription) {
           if (name === 'div') {
             // The legacy design puts "Show more" controls after this box.
-            summaryDepth =
-              attribs['class'] === 'hidden-content' ? 1 : summaryDepth + 1;
+            if (attribs['class'] === 'hidden-content') {
+              summaryDepth = 1;
+            } else {
+              summaryDepth++;
+              summaryParts.push('\n\n');
+            }
           } else if (name === 'br') {
             summaryParts.push('\n\n');
           } else if (name === 'hr') {
@@ -293,15 +297,18 @@ class RoyalRoad implements Plugin.PluginBase {
             }
             break;
           case 'div':
-            if (state === ParsingState.InDescription && --summaryDepth === 0) {
-              novel.summary = summaryParts
-                .join('')
-                .replace(/&nbsp;/g, ' ')
-                .replace(/\n{3,}/g, '\n\n')
-                .trim();
-              summaryParts.length = 0;
-              state = ParsingState.Idle;
+            if (state !== ParsingState.InDescription) break;
+            if (--summaryDepth) {
+              summaryParts.push('\n\n');
+              break;
             }
+            novel.summary = summaryParts
+              .join('')
+              .replace(/&nbsp;/g, ' ')
+              .replace(/\n{3,}/g, '\n\n')
+              .trim();
+            summaryParts.length = 0;
+            state = ParsingState.Idle;
             break;
           case 'span':
             if (state === ParsingState.InTags) {

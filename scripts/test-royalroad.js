@@ -503,8 +503,9 @@ for (const [design, page] of Object.entries(pages)) {
     for (const [body, summary] of [
       [
         '<p>Intro.</p><div><div>Spoiler.</div></div><p>Rest.</p>',
-        'Intro.\n\nSpoiler.Rest.',
+        'Intro.\n\nSpoiler.\n\nRest.',
       ],
+      ['Intro.<div>Spoiler.</div>Rest.', 'Intro.\n\nSpoiler.\n\nRest.'],
       ['<div></div><p>Rest.</p>', 'Rest.'],
     ]) {
       const html = page.novel.replace(containers[design], () =>
