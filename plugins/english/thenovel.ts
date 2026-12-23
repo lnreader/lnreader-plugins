@@ -322,10 +322,7 @@ class TheNovelPlugin implements Plugin.PagePlugin {
     };
   }
 
-  async parsePage(
-    novelPath: string,
-    page: string,
-  ): Promise<Plugin.SourcePage> {
+  async parsePage(novelPath: string, page: string): Promise<Plugin.SourcePage> {
     const { site } = await this.readNovel(novelPath);
     const { chapters } = await this.chapterList(novelPath, site, +page);
     return { chapters };
