@@ -5,15 +5,15 @@ import { Filters, FilterTypes } from '@libs/filterInputs';
 import { NovelStatus } from '@libs/novelStatus';
 import { isUrlAbsolute } from '@libs/isAbsoluteUrl';
 import { storage } from '@libs/storage';
+import { createPluginError, PluginError } from '@libs/pluginError';
 
 class RoyalRoad implements Plugin.PluginBase {
   id = 'royalroad';
   name = 'Royal Road';
-  version = '2.3.5';
+  version = '2.3.6';
   icon = 'src/en/royalroad/icon.png';
   site = 'https://www.royalroad.com/';
 
-  enableVol = storage.get('enableVol');
   pluginSettings = {
     enableVol: {
       value: '',
@@ -49,6 +49,9 @@ class RoyalRoad implements Plugin.PluginBase {
     return page;
   }
 
+  // Royal Road serves two designs. A visitor who picks "Redesign" on the site,
+  // for example in WebView, gets a cookie that also switches the pages this
+  // plugin receives, so every parser here has to read both designs.
   parseNovels(html: string) {
     const baseUrl = this.site;
     const novels: Plugin.NovelItem[] = [];
@@ -56,8 +59,12 @@ class RoyalRoad implements Plugin.PluginBase {
     let state: ParsingState = ParsingState.Idle;
     const parser = new Parser({
       onopentag(name, attribs) {
-        if (attribs['class']?.includes('fiction-list-item')) {
+        if (
+          attribs['class']?.includes('fiction-list-item') ||
+          attribs['class']?.includes('fiction-card-expanded')
+        ) {
           state = ParsingState.Novel;
+          tempNovel = {};
         }
         if (state !== ParsingState.Novel) return;
 
@@ -73,17 +80,14 @@ class RoyalRoad implements Plugin.PluginBase {
               tempNovel.cover = !isUrlAbsolute(attribs['src'])
                 ? baseUrl + attribs['src'].slice(1)
                 : attribs['src'];
+              // The first link and cover are all a card has to give. The
+              // redesign repeats both for small screens.
+              if (tempNovel.path && tempNovel.name) {
+                novels.push(tempNovel as Plugin.NovelItem);
+              }
+              state = ParsingState.Idle;
             }
             break;
-        }
-      },
-      onclosetag(name) {
-        if (name === 'figure') {
-          if (tempNovel.path && tempNovel.name) {
-            novels.push(tempNovel as Plugin.NovelItem);
-            tempNovel = {};
-          }
-          state = ParsingState.Idle;
         }
       },
     });
@@ -91,6 +95,9 @@ class RoyalRoad implements Plugin.PluginBase {
     parser.write(html);
     parser.end();
 
+    if (!novels.length && !html.includes(NO_RESULTS_TEXT)) {
+      throw unreadablePage('novel list');
+    }
     return novels;
   }
 
@@ -144,6 +151,10 @@ class RoyalRoad implements Plugin.PluginBase {
     let state: ParsingState = ParsingState.Idle;
     let statusText = '';
     let statusSpanCounter = 0;
+    // The redesign has no class names for these, so they are found by the text
+    // that comes just before them.
+    let statusIsNext = false;
+    let summaryIsNext = false;
 
     const nameParts: string[] = [];
     const summaryParts: string[] = [];
@@ -161,10 +172,20 @@ class RoyalRoad implements Plugin.PluginBase {
               state = ParsingState.InAuthor;
             } else if (state === ParsingState.InTags) {
               state = ParsingState.InTagLink;
+            } else if (
+              state === ParsingState.Idle &&
+              novel.name &&
+              attribs['href']?.startsWith('/fictions/search?tagsAdd=')
+            ) {
+              state = ParsingState.InRedesignTagLink;
             }
             break;
           case 'div':
-            if (attribs['class'] === 'description') {
+            if (
+              attribs['class'] === 'description' ||
+              (summaryIsNext && 'data-rr-show-more-content' in attribs)
+            ) {
+              summaryIsNext = false;
               state = ParsingState.InDescription;
             }
             break;
@@ -190,7 +211,10 @@ class RoyalRoad implements Plugin.PluginBase {
             }
             break;
           case 'img':
-            if (attribs['class']?.includes('thumbnail')) {
+            if (
+              attribs['class']?.includes('thumbnail') ||
+              (attribs['data-type'] === 'cover' && !novel.cover)
+            ) {
               novel.cover = attribs['src'];
               if (novel.cover && !isUrlAbsolute(novel.cover)) {
                 novel.cover = baseUrl + novel.cover.slice(1);
@@ -220,7 +244,20 @@ class RoyalRoad implements Plugin.PluginBase {
             statusText = trimmedText;
             break;
           case ParsingState.InTagLink:
+          case ParsingState.InRedesignTagLink:
             genreArray.push(trimmedText);
+            break;
+          case ParsingState.Idle:
+            if (statusIsNext && !statusText) {
+              statusText = trimmedText;
+            } else if (
+              novel.name &&
+              (trimmedText === 'Original' || trimmedText === 'Fan Fiction')
+            ) {
+              statusIsNext = true;
+            } else if (trimmedText === 'About Fiction') {
+              summaryIsNext = true;
+            }
             break;
           case ParsingState.InScript:
             scriptContentParts.push(text);
@@ -238,7 +275,10 @@ class RoyalRoad implements Plugin.PluginBase {
           case 'a':
             if (state === ParsingState.InTagLink) {
               state = ParsingState.InTags;
-            } else if (state === ParsingState.InAuthor) {
+            } else if (
+              state === ParsingState.InAuthor ||
+              state === ParsingState.InRedesignTagLink
+            ) {
               state = ParsingState.Idle;
             }
             break;
@@ -274,7 +314,11 @@ class RoyalRoad implements Plugin.PluginBase {
         }
       },
       onend() {
-        switch (statusText) {
+        if (!novel.genres && genreArray.length) {
+          novel.genres = genreArray.join(', ');
+        }
+
+        switch (statusText.toUpperCase()) {
           case 'ONGOING':
             novel.status = NovelStatus.Ongoing;
             break;
@@ -302,7 +346,16 @@ class RoyalRoad implements Plugin.PluginBase {
     parser.write(html);
     parser.end();
 
-    return novel as Plugin.NovelItem;
+    // The app stores whatever is returned here over what it already has, so a
+    // page that lacks these must not pass for a novel without them.
+    const missing: string[] = [];
+    if (!novel.name) missing.push('title');
+    if (!novel.cover) missing.push('cover');
+    if (!statusText) missing.push('status');
+    if (novel.summary === undefined) missing.push('summary');
+    if (missing.length) throw unreadablePage(missing.join(', '));
+
+    return novel as Plugin.SourceNovel;
   }
 
   parseChapters(scriptContent: string): Plugin.ChapterItem[] {
@@ -310,11 +363,12 @@ class RoyalRoad implements Plugin.PluginBase {
       /window\.chapters\s*=\s*(\[.*?\]);/,
     );
     const volumeMatch = scriptContent.match(/window\.volumes\s*=\s*(\[.*?\]);/);
-    const chapterJson: ChapterEntry[] = chapterMatch?.[1]
-      ? JSON.parse(chapterMatch[1])
-      : [];
+    if (!chapterMatch) throw unreadablePage('chapter list');
+    const chapterJson: ChapterEntry[] = JSON.parse(chapterMatch[1]);
     const volumeJson: VolumeEntry[] =
-      volumeMatch?.[1] && this.enableVol ? JSON.parse(volumeMatch[1]) : [];
+      volumeMatch?.[1] && storage.get('enableVol')
+        ? JSON.parse(volumeMatch[1])
+        : [];
 
     return chapterJson.map((chapter: ChapterEntry) => {
       const matchingVolume = volumeJson.find(
@@ -406,7 +460,10 @@ class RoyalRoad implements Plugin.PluginBase {
               state = ParsingState.InChapter;
               stateDepth = depth;
               isBeforeChapter = false;
-            } else if (classes.includes('author-note-portlet')) {
+            } else if (
+              classes.includes('author-note-portlet') ||
+              classes.includes('author-note-card')
+            ) {
               state = ParsingState.InNote;
               stateDepth = depth;
             }
@@ -497,9 +554,11 @@ class RoyalRoad implements Plugin.PluginBase {
     parser.write(html);
     parser.end();
 
+    if (!chapterHtmlParts.length) throw unreadablePage('chapter text');
+
     return [
       beforeNotesParts.length > 0 ? beforeNotesParts.join('') : null,
-      chapterHtmlParts.length > 0 ? chapterHtmlParts.join('').trim() : null,
+      chapterHtmlParts.join('').trim(),
       afterNotesParts.length > 0 ? afterNotesParts.join('') : null,
     ]
       .filter(Boolean)
@@ -1002,12 +1061,24 @@ enum ParsingState {
   InDescription,
   InTags,
   InTagLink,
+  InRedesignTagLink,
   InStatusSpan,
   InScript,
   InNote,
   InChapter,
   InHidden,
   Novel,
+}
+
+// Both designs say this when a search has no matches or no more pages.
+const NO_RESULTS_TEXT = 'No results matching these criteria were found';
+
+// Royal Road answered, but not with the page the parser knows: a changed
+// design, or a notice in place of the content.
+function unreadablePage(missing: string) {
+  return createPluginError(PluginError.InvalidResponse, {
+    message: `Royal Road sent a page this plugin could not read (missing: ${missing}). Try again later, or check the page in WebView.`,
+  });
 }
 
 type AnubisChallenge = {
