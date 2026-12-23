@@ -41,8 +41,8 @@ type SiteNovel = {
   status?: string;
   genres?: string[];
   synopsis?: string;
-  chapterCount?: number;
-  groupedChapters?: SiteChapter[];
+  chapterCount: number;
+  groupedChapters: SiteChapter[];
 };
 
 /** The decoded text of every `self.__next_f.push([1, "..."])` call. */
@@ -84,27 +84,41 @@ const readValue = <T>(data: string, key: string): T | undefined => {
 };
 
 /**
- * Long strings are sent as their own row, `<id>:T<hex byte length>,<text>`,
- * and referenced as `$<id>`. A literal leading `$` is escaped as `$$`.
+ * Rows are `<id>:<value>` and end at a newline, except long strings, sent as
+ * `<id>:T<hex byte length>,<text>` with nothing after the text.
  */
+const readTextRow = (data: string, id: string): string => {
+  let row = 0;
+  while (row < data.length) {
+    const colon = data.indexOf(':', row);
+    if (colon === -1) break;
+    const header = /^T([0-9a-f]+),/.exec(data.slice(colon + 1, colon + 20));
+    if (!header) {
+      const newline = data.indexOf('\n', colon);
+      if (newline === -1) break;
+      row = newline + 1;
+      continue;
+    }
+    const start = colon + 1 + header[0].length;
+    let bytes = parseInt(header[1], 16);
+    let end = start;
+    while (bytes > 0 && end < data.length) {
+      const code = data.charCodeAt(end);
+      const isPair = code >= 0xd800 && code <= 0xdbff;
+      bytes -= isPair ? 4 : code < 0x80 ? 1 : code < 0x800 ? 2 : 3;
+      end += isPair ? 2 : 1;
+    }
+    if (data.slice(row, colon) === id) return data.slice(start, end);
+    row = end;
+  }
+  return '';
+};
+
+/** A long string is referenced as `$<id>`; a literal leading `$` is `$$`. */
 const readString = (data: string, value: string): string => {
   if (value.startsWith('$$')) return value.slice(1);
   const reference = value.match(/^\$([0-9a-f]+)$/);
-  if (!reference) return value;
-  const row = new RegExp(`(?:^|[^0-9a-f])${reference[1]}:T([0-9a-f]+),`).exec(
-    data,
-  );
-  if (!row) return '';
-  const start = row.index + row[0].length;
-  let bytes = parseInt(row[1], 16);
-  let end = start;
-  while (bytes > 0 && end < data.length) {
-    const code = data.charCodeAt(end);
-    const isPair = code >= 0xd800 && code <= 0xdbff;
-    bytes -= isPair ? 4 : code < 0x80 ? 1 : code < 0x800 ? 2 : 3;
-    end += isPair ? 2 : 1;
-  }
-  return data.slice(start, end);
+  return reference ? readTextRow(data, reference[1]) : value;
 };
 
 const collapse = (text?: string): string =>
@@ -133,15 +147,14 @@ const releaseTime = (text?: string): string | undefined => {
   return new Date(Date.UTC(+date[3], month, +date[2])).toISOString();
 };
 
-const PROMOTION =
-  /(novelfull|novelbuddy|novelbin|freewebnovel|lightnovelpub|libread|thenovel)\s*\.\s*(com|net|org)|If you find any errors \( ?broken links|read more novel to help us update chapter/i;
-
 const cleanChapter = (content: string): string => {
   const html = /<(p|div|br)\b/i.test(content)
     ? content
     : content
         .split(/\n+/)
-        .map(line => `<p>${line}</p>`)
+        .map(
+          line => `<p>${line.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</p>`,
+        )
         .join('');
   const $ = parseHTML(html, null, false);
   $(
@@ -149,10 +162,6 @@ const cleanChapter = (content: string): string => {
   ).remove();
   $('a').each((_, link) => {
     $(link).replaceWith($(link).contents());
-  });
-  $('p').each((_, paragraph) => {
-    const text = $(paragraph).text();
-    if (text.length < 300 && PROMOTION.test(text)) $(paragraph).remove();
   });
   const readable = $.root().text().trim() || $('img').length;
   return readable ? $.html().trim() : '';
@@ -236,8 +245,8 @@ class TheNovelPlugin implements Plugin.PluginBase {
   }
 
   private async allChapters(novel: SiteNovel): Promise<SiteChapter[]> {
-    const shown = novel.groupedChapters || [];
-    if (shown.length >= (novel.chapterCount || 0)) return shown;
+    const shown = novel.groupedChapters;
+    if (shown.length >= novel.chapterCount) return shown;
     let chapters: SiteChapter[] = [];
     let totalPages = 1;
     for (let page = 1; page <= totalPages; page++) {
@@ -261,7 +270,14 @@ class TheNovelPlugin implements Plugin.PluginBase {
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const data = readFlightData(await this.fetchText(novelPath));
     const site = readValue<SiteNovel>(data, 'novel');
-    if (!site?.id || !site.title) throw this.unexpected(novelPath);
+    if (
+      !site?.id ||
+      !site.title ||
+      typeof site.chapterCount !== 'number' ||
+      !Array.isArray(site.groupedChapters)
+    ) {
+      throw this.unexpected(novelPath);
+    }
 
     const novel: Plugin.SourceNovel = {
       path: novelPath,
@@ -282,13 +298,6 @@ class TheNovelPlugin implements Plugin.PluginBase {
     (await this.allChapters(site)).forEach(chapter => {
       byNumber[chapter.chapterNumber] = chapter;
     });
-    // Some novels list the prologue twice, as chapter 0 and again as 1.
-    if (
-      byNumber[0]?.canonicalTitle &&
-      byNumber[0].canonicalTitle === byNumber[1]?.canonicalTitle
-    ) {
-      delete byNumber[0];
-    }
     novel.chapters = Object.keys(byNumber)
       .map(Number)
       .sort((a, b) => a - b)

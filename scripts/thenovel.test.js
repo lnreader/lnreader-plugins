@@ -203,11 +203,22 @@ describe('TheNovel novel', () => {
     assert.deepEqual(
       novel.chapters.map(c => [c.chapterNumber, c.name]),
       [
+        [0, 'Chapter 0'],
         [1, 'Chapter 0'],
         [2, 'Chapter 1'],
         [3, 'Chapter 3'],
       ],
     );
+  });
+
+  it('raises when the page lacks the chapter count or list', async () => {
+    for (const fields of [{ groupedChapters: [] }, { chapterCount: 60 }]) {
+      respond = () => ({ body: novelPage(fields) });
+      await assert.rejects(
+        plugin.parseNovel('novel/a-novel'),
+        /unexpected page/,
+      );
+    }
   });
 
   it('raises when a list page has no chapters', async () => {
@@ -221,18 +232,20 @@ describe('TheNovel novel', () => {
 });
 
 describe('TheNovel chapter', () => {
-  it('keeps the story and drops adverts, links and promotion lines', async () => {
+  it('keeps the story and drops adverts and links', async () => {
     respond = () => ({
       body: chapterPage(
         '<p>“Story” — <a href="https://example.com">kept words</a>.</p>' +
           '<div data-ad-slot="mid"><ins class="slot"></ins></div>' +
-          '<p>Read the latest chapters at NovelFull.com</p>' +
+          '<p>I found it on NovelFull.com last night.</p>' +
           '<p>The end.</p>',
       ),
     });
     assert.equal(
       await plugin.parseChapter('novel/a-novel/chapter/1'),
-      '<p>“Story” — kept words.</p><p>The end.</p>',
+      '<p>“Story” — kept words.</p>' +
+        '<p>I found it on NovelFull.com last night.</p>' +
+        '<p>The end.</p>',
     );
   });
 
@@ -241,6 +254,28 @@ describe('TheNovel chapter', () => {
     assert.equal(
       await plugin.parseChapter('novel/a-novel/chapter/1'),
       '<p>One.</p><p>Two.</p>',
+    );
+  });
+
+  it('keeps angle brackets and ampersands of plain text visible', async () => {
+    respond = () => ({ body: chapterPage('<Level Up!>\n\nHP &lt; MP & more') });
+    assert.equal(
+      await plugin.parseChapter('novel/a-novel/chapter/1'),
+      '<p>&lt;Level Up!&gt;</p><p>HP &amp;lt; MP &amp; more</p>',
+    );
+  });
+
+  it('finds a text row that directly follows one ending in hex', async () => {
+    respond = () => ({
+      body: page(
+        '5:{"initialChapterData":{"content":"$1f"}}\n' +
+          textRow('1e', 'é then\n1f:T3,no, the end') +
+          textRow('1f', '<p>Found.</p>'),
+      ),
+    });
+    assert.equal(
+      await plugin.parseChapter('novel/a-novel/chapter/1'),
+      '<p>Found.</p>',
     );
   });
 
