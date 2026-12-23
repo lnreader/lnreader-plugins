@@ -310,7 +310,11 @@ class LordOfTheMysteries implements Plugin.PluginBase {
     article.find('figure').each((_, el) => {
       const caption = clean($(el).find('figcaption').first().text());
       $(el).find('figcaption').remove();
-      if (caption) $(el).after(`<p><em>${caption}</em></p>`);
+      if (caption) {
+        const paragraph = $('<p><em></em></p>');
+        paragraph.find('em').text(caption);
+        $(el).after(paragraph);
+      }
     });
     article.find('a').each((_, el) => {
       $(el).replaceWith($(el).html() || '');
