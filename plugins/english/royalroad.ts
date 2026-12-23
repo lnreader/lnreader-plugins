@@ -428,6 +428,7 @@ class RoyalRoad implements Plugin.PluginBase {
     const afterNotesParts: string[] = [];
     let isBeforeChapter = true;
     let chapterHasContent = false;
+    let inCode = false;
 
     const match = html.match(/<style>\n\s+.(.+?){[^{]+?display: none;/);
     const hiddenClass = match?.[1]?.trim();
@@ -495,6 +496,7 @@ class RoyalRoad implements Plugin.PluginBase {
 
           if (state === ParsingState.InChapter) {
             if (name === 'img') chapterHasContent = true;
+            if (name === 'script' || name === 'style') inCode = true;
             chapterHtmlParts.push(tag);
           } else {
             notesHtmlParts.push(tag);
@@ -504,7 +506,7 @@ class RoyalRoad implements Plugin.PluginBase {
       ontext(text) {
         switch (state) {
           case ParsingState.InChapter:
-            if (text.trim()) chapterHasContent = true;
+            if (!inCode && text.trim()) chapterHasContent = true;
             chapterHtmlParts.push(escapeHtml(text));
             break;
           case ParsingState.InNote:
@@ -513,6 +515,7 @@ class RoyalRoad implements Plugin.PluginBase {
         }
       },
       onclosetag(name) {
+        if (name === 'script' || name === 'style') inCode = false;
         if (depth === stateDepth) {
           switch (state) {
             case ParsingState.InHidden:

@@ -451,6 +451,15 @@ for (const [design, page] of Object.entries(pages)) {
     });
   });
 
+  test(`${design} design: a novel without a cover opens with the site's placeholder`, async () => {
+    const placeholder = '/dist/img/nocover-new-min.png';
+    const html = page.novel.replace(cover(page.size), placeholder);
+    assert.notEqual(html, page.novel);
+    const novel = await pluginFor(html).parseNovel('fiction/1');
+    assert.equal(novel.cover, 'https://www.royalroad.com' + placeholder);
+    assert.equal(novel.summary, 'First.\n\nSecond.');
+  });
+
   test(`${design} design: a chapter has its text and the author's note`, async () => {
     const text = await pluginFor(page.chapter).parseChapter('fiction/1');
     assert.match(text, /<p>Text\.<\/p>/);
@@ -527,6 +536,7 @@ for (const [design, page] of Object.entries(pages)) {
       '',
       ' <p> &nbsp; </p><div><br></div> ',
       '<p class="x1">Stolen from Royal Road.</p>',
+      '<style>.a { color: red; }</style><script>var a = 1;</script>',
     ]) {
       await assert.rejects(chapter(body), error => {
         assert.equal(error.code, unreadable.code);
@@ -537,6 +547,10 @@ for (const [design, page] of Object.entries(pages)) {
     assert.match(
       await chapter('<p><img src="/map.png"></p>'),
       /<img src="\/map\.png">/,
+    );
+    assert.match(
+      await chapter('<style>.a { color: red; }</style><p>Text.</p>'),
+      /<p>Text\.<\/p>/,
     );
   });
 }
