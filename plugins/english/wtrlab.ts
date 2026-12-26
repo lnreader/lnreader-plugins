@@ -17,6 +17,22 @@ const CHAPTER_FETCH_GAP_MS = 1000;
 const SESSION_NOTE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_RATE_LIMIT_WAIT_MS = 60 * 1000;
 const CHALLENGE_COOLDOWN_MS = 15 * 1000;
+const ENC_KEY_STORAGE_KEY = 'wtrlab_enc_key';
+const GLOSSARY_TOKEN_RE = /(?:wtr-lab\s+)?※([0-9]+)[⛬〓]/g;
+const IMAGE_TAG_RE = /\[\s*image\s*\]/i;
+const IMAGE_SPLIT_RE = /(\[\s*image\s*\])/gi;
+const IMAGE_EXACT_RE = /^\[\s*image\s*\]$/i;
+const HTML_TAG_RE = /<[^>]*>/g;
+const NEXT_CHUNK_RE = /_next\/static\/chunks\/.+\.js(?:$|\?)/i;
+const NEXT_RUNTIME_CHUNK_RE =
+  /(?:^|\/)(?:turbopack|webpack|framework|polyfills|main)-/i;
+
+function resolveSiteUrl(site: string, target: string): string {
+  if (!target) return '';
+  if (/^https?:\/\//i.test(target)) return target;
+  if (target.startsWith('//')) return 'https:' + target;
+  return site.replace(/\/$/, '') + '/' + target.replace(/^\//, '');
+}
 
 function decodeReveal(b64: string): string {
   try {
@@ -488,6 +504,26 @@ class WTRLAB implements Plugin.PluginBase {
     return headers;
   }
 
+  buildId: string | null = null;
+
+  async getBuildId(forceRefresh = false): Promise<string> {
+    if (!forceRefresh && this.buildId) return this.buildId;
+    const finderPage = await this.fetchSite(this.site + 'en/novel-finder').then(
+      res => res.text(),
+    );
+    const finderCheerio = parseHTML(finderPage);
+    const nextData = finderCheerio('#__NEXT_DATA__').html();
+    if (!nextData) {
+      throw new Error('Could not find __NEXT_DATA__ on novel finder page');
+    }
+    const parsedBuildId = JSON.parse(nextData)?.buildId;
+    if (typeof parsedBuildId !== 'string' || !parsedBuildId) {
+      throw new Error('Could not find buildId on novel finder page');
+    }
+    this.buildId = parsedBuildId;
+    return parsedBuildId;
+  }
+
   async popularNovels(
     page: number,
     {
@@ -575,19 +611,23 @@ class WTRLAB implements Plugin.PluginBase {
 
       return novels;
     } else {
-      const finderPage = await this.fetchSite(
-        this.site + 'en/novel-finder',
-      ).then(res => res.text());
-      const finderCheerio = parseHTML(finderPage);
-      const nextData = finderCheerio('#__NEXT_DATA__').html();
-      if (!nextData) {
-        throw new Error('Could not find __NEXT_DATA__ on novel finder page');
+      const fetchFinder = async (forceRefresh: boolean) => {
+        const buildId = await this.getBuildId(forceRefresh);
+        link = `${this.site}_next/data/${buildId}/en/novel-finder.json?${params.toString()}`;
+        return this.fetchSite(link);
+      };
+
+      let response: Response;
+      try {
+        response = await fetchFinder(false);
+      } catch (error) {
+        if ((error as { status?: number })?.status === 404 && this.buildId) {
+          response = await fetchFinder(true);
+        } else {
+          throw error;
+        }
       }
-      const buildId = JSON.parse(nextData).buildId;
 
-      link = `${this.site}_next/data/${buildId}/en/novel-finder.json?${params.toString()}`;
-
-      const response = await this.fetchSite(link);
       const json = await response.json();
       const seenIds = new Set();
 
@@ -649,12 +689,22 @@ class WTRLAB implements Plugin.PluginBase {
       summary: resolveTokens(loadedCheerio('.lead').text().trim()),
     };
 
+    let nextData: {
+      buildId?: string;
+      props?: {
+        pageProps?: {
+          serie?: { serie_data?: SerieData };
+          tags?: { title?: string }[];
+        };
+      };
+    } | null = null;
     if (nextDataText) {
       try {
-        const jsonData = JSON.parse(nextDataText);
-        const serieData = jsonData?.props?.pageProps?.serie?.serie_data;
-
-        // console.log('Parsed novel JSON data:', serieData);
+        nextData = JSON.parse(nextDataText);
+        if (typeof nextData?.buildId === 'string' && nextData.buildId) {
+          this.buildId = nextData.buildId;
+        }
+        const serieData = nextData?.props?.pageProps?.serie?.serie_data;
 
         if (serieData) {
           novel.name = resolveTokens(serieData.data?.title || '');
@@ -707,42 +757,35 @@ class WTRLAB implements Plugin.PluginBase {
     // names appear only as the text of their chip links.
     const labels: string[] = [];
 
-    if (nextDataText) {
-      try {
-        const tagData = JSON.parse(nextDataText);
-        const pageProps = tagData?.props?.pageProps;
-        const ids: number[] = pageProps?.serie?.serie_data?.genres || [];
+    if (nextData) {
+      const pageProps = nextData.props?.pageProps;
+      const ids: number[] = pageProps?.serie?.serie_data?.genres || [];
 
-        const genreNames = new Map<number, string>();
-        loadedCheerio('a[href*="novel-list?genre="]').each((i, el) => {
-          const href = loadedCheerio(el).attr('href') || '';
-          const matched = href.match(/genre=(\d+)/);
-          const name = loadedCheerio(el).text().trim();
-          if (matched && name) genreNames.set(parseInt(matched[1], 10), name);
-        });
+      const genreNames = new Map<number, string>();
+      loadedCheerio('a[href*="novel-list?genre="]').each((i, el) => {
+        const href = loadedCheerio(el).attr('href') || '';
+        const matched = href.match(/genre=(\d+)/);
+        const name = loadedCheerio(el).text().trim();
+        if (matched && name) genreNames.set(parseInt(matched[1], 10), name);
+      });
 
-        for (const id of ids) {
-          const name = genreNames.get(id);
-          if (name) {
-            labels.push(name.charAt(0).toUpperCase() + name.slice(1));
-          }
+      for (const id of ids) {
+        const name = genreNames.get(id);
+        if (name) {
+          labels.push(name.charAt(0).toUpperCase() + name.slice(1));
         }
+      }
 
-        if (Array.isArray(pageProps?.tags)) {
-          for (const tag of pageProps.tags) {
-            const title = tag?.title && resolveTokens(String(tag.title).trim());
-            if (title) labels.push(title);
-          }
+      if (Array.isArray(pageProps?.tags)) {
+        for (const tag of pageProps.tags) {
+          const title = tag?.title && resolveTokens(String(tag.title).trim());
+          if (title) labels.push(title);
         }
-      } catch (error) {
-        console.error('Failed to read genres/tags from __NEXT_DATA__:', error);
       }
     }
 
     if (labels.length > 0) {
-      novel.genres = labels
-        .filter((label, index) => labels.indexOf(label) === index)
-        .join(', ');
+      novel.genres = Array.from(new Set(labels)).join(', ');
     }
 
     if (!novel.author) {
@@ -788,18 +831,9 @@ class WTRLAB implements Plugin.PluginBase {
     if (chapterCountMatch) {
       chapterCount = parseInt(chapterCountMatch[1]);
     }
-    if (chapterCount === 0 && nextDataText) {
-      try {
-        const jsonData = JSON.parse(nextDataText);
-
-        chapterCount =
-          jsonData?.props?.pageProps?.serie?.serie_data?.chapter_count ?? 0;
-      } catch (error) {
-        console.error(
-          'Failed to parse chapter_count from __NEXT_DATA__:',
-          error,
-        );
-      }
+    if (chapterCount === 0 && nextData) {
+      chapterCount =
+        nextData.props?.pageProps?.serie?.serie_data?.chapter_count ?? 0;
     }
     let chapters: Plugin.ChapterItem[] = [];
 
@@ -886,21 +920,41 @@ class WTRLAB implements Plugin.PluginBase {
 
   /**
    * The key is baked into a build chunk and only changes with a site deploy.
-   * Finding it means loading the chapter page and then up to ~50 scripts in
-   * turn, so do that once per app run, not once per chapter. A decrypt
-   * failure with the cached key drops it (see parseChapter).
+   * Cache it in memory and @libs/storage so cold starts do not rescan dozens
+   * of scripts; a decrypt failure clears it and rescans once.
    */
   encKey: string | null = null;
   encKeyPending: Promise<string> | null = null;
 
+  getCachedKey(): string | null {
+    if (this.encKey) return this.encKey;
+    const stored = (storage.get<string>(ENC_KEY_STORAGE_KEY) || '').trim();
+    if (stored) {
+      this.encKey = stored;
+      return stored;
+    }
+    return null;
+  }
+
+  setCachedKey(key: string): void {
+    this.encKey = key;
+    storage.set(ENC_KEY_STORAGE_KEY, key);
+  }
+
+  clearCachedKey(): void {
+    this.encKey = null;
+    storage.delete(ENC_KEY_STORAGE_KEY);
+  }
+
   loadKey(url: string, page: CheerioAPI | null): Promise<string> {
-    if (this.encKey) return Promise.resolve(this.encKey);
+    const cached = this.getCachedKey();
+    if (cached) return Promise.resolve(cached);
     if (!this.encKeyPending) {
       this.encKeyPending = (async () => {
         const $ =
           page ?? parseHTML(await this.fetchSite(url).then(res => res.text()));
         const key = await this.getKey($);
-        this.encKey = key;
+        this.setCachedKey(key);
         return key;
       })().finally(() => {
         this.encKeyPending = null;
@@ -910,27 +964,30 @@ class WTRLAB implements Plugin.PluginBase {
   }
 
   async getKey($: CheerioAPI): Promise<string> {
-    const URLs: string[] = [];
+    const seen = new Set<string>();
+    const chunkUrls: string[] = [];
+    const fallbackUrls: string[] = [];
 
-    // Find URL with encryption key; preserve document order while covering
-    // scripts placed outside <head> too.
+    // Page-specific decryption chunks are typically appended near the end of
+    // Next.js chunk lists. Scan those in reverse order before vendors/manifests.
     const scripts = $('script[src]').toArray();
     for (const el of scripts) {
       const src = $(el).attr('src');
-      if (!src) continue;
-      if (URLs.includes(src)) continue;
-      URLs.push(src);
+      if (!src || seen.has(src)) continue;
+      seen.add(src);
+      if (NEXT_CHUNK_RE.test(src) && !NEXT_RUNTIME_CHUNK_RE.test(src)) {
+        chunkUrls.push(src);
+      } else {
+        fallbackUrls.push(src);
+      }
     }
+
+    const URLs = [...chunkUrls.reverse(), ...fallbackUrls];
 
     for (const src of URLs) {
       // A missing script moves on to the next one. A block stops the scan.
       this.assertNotCoolingDown();
-      const scriptUrl = /^https?:\/\//i.test(src)
-        ? src
-        : src.startsWith('//')
-          ? 'https:' + src
-          : this.site.replace(/\/$/, '') + '/' + src.replace(/^\//, '');
-      const script = await fetchApi(scriptUrl);
+      const script = await fetchApi(resolveSiteUrl(this.site, src));
       this.assertNotChallenged(script);
       if (!script.ok) continue;
       const encKey = extractEncryptionKey(await script.text());
@@ -959,6 +1016,9 @@ class WTRLAB implements Plugin.PluginBase {
         'method': 'POST',
       },
     );
+    if (!response.ok) {
+      throw httpError(response.status, undefined, response.url || undefined);
+    }
     const translated = await response.json();
     const out = translated && translated[0] ? translated[0] : [];
     return out as string[];
@@ -987,7 +1047,11 @@ class WTRLAB implements Plugin.PluginBase {
 
       loadedCheerio = parseHTML(body);
       const chapterJson = loadedCheerio('#__NEXT_DATA__').html() + '';
-      const jsonData: NovelJson = JSON.parse(chapterJson);
+      const jsonData: NovelJson & { buildId?: string } =
+        JSON.parse(chapterJson);
+      if (typeof jsonData.buildId === 'string' && jsonData.buildId) {
+        this.buildId = jsonData.buildId;
+      }
 
       // const chapterID = jsonData.props.pageProps.serie.chapter.id;
       rawId = jsonData.props.pageProps.serie.chapter.raw_id;
@@ -1120,7 +1184,7 @@ class WTRLAB implements Plugin.PluginBase {
       chapterTitle = resolveTokens(chapterTitle, true);
       if (dictionary.length > 0) {
         chapterTitle = chapterTitle.replace(
-          /(?:wtr-lab\s+)?※([0-9]+)[⛬〓]/g,
+          GLOSSARY_TOKEN_RE,
           (m: string, index: string) => dictionary[parseInt(index)] || m,
         );
       }
@@ -1136,7 +1200,7 @@ class WTRLAB implements Plugin.PluginBase {
       (chapterContent.startsWith('arr:') || chapterContent.startsWith('str:'))
     ) {
       const encrypted: string = chapterContent;
-      const hadCachedKey = this.encKey !== null;
+      const hadCachedKey = this.getCachedKey() !== null;
       chapterContent = await this.decrypt(
         encrypted,
         await this.loadKey(url, loadedCheerio),
@@ -1145,7 +1209,7 @@ class WTRLAB implements Plugin.PluginBase {
         Object.prototype.hasOwnProperty.call(value, 'error');
       if (failed(chapterContent) && hadCachedKey) {
         // A site deploy rotated the key. Find the new one once and retry.
-        this.encKey = null;
+        this.clearCachedKey();
         chapterContent = await this.decrypt(
           encrypted,
           await this.loadKey(url, null),
@@ -1180,21 +1244,6 @@ class WTRLAB implements Plugin.PluginBase {
         : [];
     let imageIndex = 0;
 
-    const resolveImageUrl = (imgUrl: string): string => {
-      if (!imgUrl) return '';
-      if (/^https?:\/\//i.test(imgUrl)) return imgUrl;
-      if (imgUrl.startsWith('//')) return 'https:' + imgUrl;
-      return this.site.replace(/\/$/, '') + '/' + imgUrl.replace(/^\//, '');
-    };
-
-    const escapeAttr = (str: string): string =>
-      str
-        .replace(/&/g, '&amp;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
-
     const paragraphs: string[] = Array.isArray(chapterContent)
       ? chapterContent
       : typeof chapterContent === 'string'
@@ -1207,20 +1256,20 @@ class WTRLAB implements Plugin.PluginBase {
       text = resolveTokens(text, true);
       if (dictionary.length > 0) {
         text = text.replace(
-          /(?:wtr-lab\s+)?※([0-9]+)[⛬〓]/g,
+          GLOSSARY_TOKEN_RE,
           (m: string, index: string) => dictionary[parseInt(index)] || m,
         );
       }
 
-      if (/\[\s*image\s*\]/i.test(text)) {
-        const parts = text.split(/(\[\s*image\s*\])/gi);
+      if (IMAGE_TAG_RE.test(text)) {
+        const parts = text.split(IMAGE_SPLIT_RE);
         let paragraphHtml = '';
         for (const part of parts) {
-          if (/^\[\s*image\s*\]$/i.test(part.trim())) {
+          if (IMAGE_EXACT_RE.test(part.trim())) {
             const nextImg = images[imageIndex++];
             if (nextImg) {
-              paragraphHtml += `<img src="${escapeAttr(
-                resolveImageUrl(nextImg),
+              paragraphHtml += `<img src="${escapeHtml(
+                resolveSiteUrl(this.site, nextImg),
               )}" />`;
               hasBody = true;
             } else {
@@ -1229,7 +1278,7 @@ class WTRLAB implements Plugin.PluginBase {
             }
           } else if (part) {
             paragraphHtml += part;
-            if (part.replace(/<[^>]*>/g, '').trim()) hasBody = true;
+            if (part.replace(HTML_TAG_RE, '').trim()) hasBody = true;
           }
         }
         if (paragraphHtml.trim()) {
@@ -1237,15 +1286,15 @@ class WTRLAB implements Plugin.PluginBase {
         }
       } else {
         htmlString += `<p>${text}</p>`;
-        if (text.replace(/<[^>]*>/g, '').trim()) hasBody = true;
+        if (text.replace(HTML_TAG_RE, '').trim()) hasBody = true;
       }
     }
 
     while (imageIndex < images.length) {
       const remainingImg = images[imageIndex++];
       if (remainingImg) {
-        htmlString += `<p><img src="${escapeAttr(
-          resolveImageUrl(remainingImg),
+        htmlString += `<p><img src="${escapeHtml(
+          resolveSiteUrl(this.site, remainingImg),
         )}" /></p>`;
         hasBody = true;
       }

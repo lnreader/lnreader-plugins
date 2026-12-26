@@ -491,5 +491,112 @@ describe('WTR-LAB chapter loading', () => {
       };
       assert.match(await plugin.parseChapter(CHAPTER_PATH), /Secret line/);
     });
+
+    it('scans app chunks in reverse order before vendors and manifests', async () => {
+      const inner = handler;
+      handler = (url, init) => {
+        if (url.endsWith(CHAPTER_PATH)) {
+          return mockResponse({
+            body: [
+              '<html><head>',
+              '<script src="/_next/static/chunks/vendor1.js"></script>',
+              '<script src="/_next/static/chunks/vendor2.js"></script>',
+              '<script src="/_next/static/chunks/reader.js"></script>',
+              '<script src="/_next/static/chunks/turbopack-123.js"></script>',
+              '<script src="/_next/static/build/_ssgManifest.js"></script>',
+              '<script src="/_next/static/build/_buildManifest.js"></script>',
+              '</head></html>',
+            ].join(''),
+          });
+        }
+        if (url.endsWith('/_next/static/chunks/reader.js')) {
+          return mockResponse({
+            body: `let D=new TextEncoder;let e=D.encode("${key}".slice(0,32));crypto.subtle.importKey("raw",e,{name:"AES-GCM"},!1,["decrypt"]);`,
+          });
+        }
+        if (url.includes('/_next/static/')) {
+          return mockResponse({ body: 'noop()' });
+        }
+        return inner(url, init);
+      };
+      assert.match(await plugin.parseChapter(CHAPTER_PATH), /Secret line/);
+      assert.equal(count('/_next/static/'), 1);
+      assert.equal(count('/_next/static/chunks/reader.js'), 1);
+    });
+
+    it('reuses a persisted encryption key from storage without fetching scripts', async () => {
+      storage.set('wtrlab_enc_key', KEY_A);
+      assert.equal(plugin.encKey, null);
+      assert.match(await plugin.parseChapter(CHAPTER_PATH), /Secret line/);
+      assert.equal(count('/chapter-1'), 0);
+      assert.equal(count('_next/'), 0);
+    });
+
+    it('clears a stale persisted encryption key and saves the rotated key', async () => {
+      storage.set('wtrlab_enc_key', KEY_A);
+      key = KEY_B;
+      assert.match(await plugin.parseChapter(CHAPTER_PATH), /Secret line/);
+      assert.equal(count('_next/b.js'), 1);
+      assert.equal(storage.get('wtrlab_enc_key'), KEY_B);
+    });
+  });
+
+  describe('novel-finder buildId caching', () => {
+    it('caches buildId across calls and refreshes once on 404', async () => {
+      let currentBuild = 'build-1';
+      const novelPayload = {
+        pageProps: {
+          series: [
+            {
+              raw_id: 1,
+              slug: 'test-novel',
+              data: { title: 'Test Novel', image: 'https://example.com/1.jpg' },
+            },
+          ],
+        },
+      };
+      handler = url => {
+        if (url.endsWith('/en/novel-finder')) {
+          return mockResponse({
+            body: `<html><script id="__NEXT_DATA__" type="application/json">${JSON.stringify({ buildId: currentBuild })}</script></html>`,
+          });
+        }
+        if (url.includes(`/_next/data/${currentBuild}/en/novel-finder.json`)) {
+          return json(novelPayload);
+        }
+        if (url.includes('/_next/data/')) {
+          return mockResponse({ status: 404, body: 'Not found' });
+        }
+        return json({}, { status: 404 });
+      };
+
+      const countFinderPage = () =>
+        calls.filter(u => u.endsWith('/en/novel-finder')).length;
+
+      const first = await plugin.popularNovels(1, {
+        showLatestNovels: false,
+        filters: plugin.filters,
+      });
+      assert.equal(first.length, 1);
+      assert.equal(countFinderPage(), 1);
+
+      const second = await plugin.searchNovels('test', 1);
+      assert.equal(second.length, 1);
+      assert.equal(
+        countFinderPage(),
+        1,
+        'cached buildId avoids re-fetching novel-finder page',
+      );
+
+      currentBuild = 'build-2';
+      const third = await plugin.searchNovels('test2', 1);
+      assert.equal(third.length, 1);
+      assert.equal(
+        countFinderPage(),
+        2,
+        '404 triggers a single buildId refresh',
+      );
+      assert.equal(count('/_next/data/build-2/en/novel-finder.json'), 1);
+    });
   });
 });
