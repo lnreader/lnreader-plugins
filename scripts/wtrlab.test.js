@@ -15,6 +15,7 @@ const REPO_ROOT = path.join(__dirname, '..');
 const require = createRequire(import.meta.url);
 
 const PLUGIN_CLOUDFLARE = 'Cloudflare is blocking requests. Try again later.';
+const PLUGIN_CAPTCHA = 'Captcha error, please open in webview';
 const PLUGIN_RATE_LIMITED = 'Too many requests (429). Please try again later.';
 const PLUGIN_EMPTY = 'No readable content was found.';
 
@@ -760,6 +761,362 @@ describe('WTR-LAB chapter loading', () => {
       assert.match(html, /decryption error/i);
       assert.equal(storage.get('wtrlab_enc_key'), undefined);
       assert.equal(plugin.encKey, null);
+    });
+  });
+
+  describe('glossary replacement and spacing (#2228)', () => {
+    const withGlossary = (body, glossaryData, extra = {}) => ({
+      success: true,
+      chapter: { title: extra.title || 'Chapter 1' },
+      data: {
+        data: {
+          title: extra.title || 'Chapter 1',
+          body,
+          glossary_data: glossaryData,
+          ...(extra.patch ? { patch: extra.patch } : {}),
+        },
+      },
+    });
+
+    it('replaces raw Chinese terms in English text with proper spacing', async () => {
+      handler = url =>
+        url.includes('/api/reader/get')
+          ? json(
+              withGlossary(
+                [
+                  'sealing dragonfly-type异兽.',
+                  'thanks to these异兽.',
+                  'His冥眼 spun',
+                ],
+                {
+                  terms: [
+                    ['Strange Beast', '异兽'],
+                    ['Dark Eye', '冥眼'],
+                  ],
+                },
+              ),
+            )
+          : json({}, { status: 404 });
+
+      const html = await plugin.parseChapter(CHAPTER_PATH);
+      assert.equal(
+        html,
+        '<h3>Chapter 1</h3><p>sealing dragonfly-type Strange Beast.</p><p>thanks to these Strange Beast.</p><p>His Dark Eye spun</p>',
+      );
+    });
+
+    it('spaces adjacent replacements without adding spurious spaces around punctuation or suffixes', async () => {
+      handler = url =>
+        url.includes('/api/reader/get')
+          ? json(
+              withGlossary(
+                [
+                  '※0⛬※1⛬',
+                  '冥眼异兽',
+                  '"※0⛬?"',
+                  'the ※0⛬,',
+                  "※0⛬'s power",
+                  'these异兽s',
+                ],
+                {
+                  terms: [
+                    ['Dark Eye', '冥眼'],
+                    ['Strange Beast', '异兽'],
+                  ],
+                },
+              ),
+            )
+          : json({}, { status: 404 });
+
+      const html = await plugin.parseChapter(CHAPTER_PATH);
+      assert.equal(
+        html,
+        `<h3>Chapter 1</h3><p>Dark Eye Strange Beast</p><p>Dark Eye Strange Beast</p><p>"Dark Eye?"</p><p>the Dark Eye,</p><p>Dark Eye's power</p><p>these Strange Beasts</p>`,
+      );
+    });
+
+    it('matches longest term first in a single pass without re-matching replaced English', async () => {
+      handler = url =>
+        url.includes('/api/reader/get')
+          ? json(
+              withGlossary(['these蜻蜓异兽.'], {
+                terms: [
+                  ['Strange Beast', '异兽'],
+                  ['Dragonfly Strange Beast', '蜻蜓异兽'],
+                ],
+              }),
+            )
+          : json({}, { status: 404 });
+
+      const html = await plugin.parseChapter(CHAPTER_PATH);
+      assert.equal(
+        html,
+        '<h3>Chapter 1</h3><p>these Dragonfly Strange Beast.</p>',
+      );
+    });
+
+    it('supports pipe-separated aliases, underscores/wildcard punctuation, and patch entries', async () => {
+      handler = url =>
+        url.includes('/api/reader/get')
+          ? json(
+              withGlossary(
+                ['Using 玄眼 and 冥·眼 with 铁剑.'],
+                { terms: [['Dark Eye', '_冥_眼_|玄眼']] },
+                { patch: [{ en: 'Iron Sword', zh: '铁剑' }] },
+              ),
+            )
+          : json({}, { status: 404 });
+
+      const html = await plugin.parseChapter(CHAPTER_PATH);
+      assert.equal(
+        html,
+        '<h3>Chapter 1</h3><p>Using Dark Eye and Dark Eye with Iron Sword.</p>',
+      );
+    });
+
+    it('resolves spaced/legacy tokens, escapes glossary HTML, and skips matches inside HTML tags', async () => {
+      handler = url =>
+        url.includes('/api/reader/get')
+          ? json(
+              withGlossary(
+                ['wtr-lab ※0⛬ and ※ 0 ⛬', '<a title="foo">foo</a>'],
+                {
+                  terms: [
+                    ['A & B <C>', '甲'],
+                    ['BAR', 'foo'],
+                  ],
+                },
+              ),
+            )
+          : json({}, { status: 404 });
+
+      const html = await plugin.parseChapter(CHAPTER_PATH);
+      assert.equal(
+        html,
+        '<h3>Chapter 1</h3><p>A &amp; B &lt;C&gt; and A &amp; B &lt;C&gt;</p><p><a title="foo">BAR</a></p>',
+      );
+    });
+
+    it('applies raw Chinese glossary replacement to chapterTitle as well as body', async () => {
+      handler = url =>
+        url.includes('/api/reader/get')
+          ? json(
+              withGlossary(
+                ['The 异兽 roared.'],
+                { terms: [['Strange Beast', '异兽']] },
+                { title: 'Chapter 1: Attack of the异兽' },
+              ),
+            )
+          : json({}, { status: 404 });
+
+      const html = await plugin.parseChapter(CHAPTER_PATH);
+      assert.equal(
+        html,
+        '<h3>Chapter 1: Attack of the Strange Beast</h3><p>The Strange Beast roared.</p>',
+      );
+    });
+  });
+
+  describe('chapter number formatting (#2227)', () => {
+    it('prefixes unnumbered chapter titles with Chapter N: and preserves already-numbered titles', async () => {
+      handler = url => {
+        if (url.includes('/api/chapters/7675')) {
+          return json({
+            chapters: [
+              {
+                order: 1,
+                title: 'Awakening Ceremony',
+                updated_at: '2024-07-12',
+              },
+              {
+                order: 2,
+                title: 'Choose a pet (Part 1)',
+                updated_at: '2024-07-12',
+              },
+              { order: 5, title: '100 Years Later', updated_at: '2024-07-12' },
+              {
+                order: 10,
+                title: 'Chapter 1 The People of Chongyang',
+                updated_at: '2024-07-12',
+              },
+              {
+                order: 11,
+                title: 'Chapter 4: Saving the Day',
+                updated_at: '2024-07-12',
+              },
+              {
+                order: 12,
+                title: '#157 New evolutionary route',
+                updated_at: '2024-07-12',
+              },
+              {
+                order: 13,
+                title: 'Ch. 12 Awakening',
+                updated_at: '2024-07-12',
+              },
+              { order: 14, title: '12. Awakening', updated_at: '2024-07-12' },
+              { order: 15, title: '第155章 蚊灾', updated_at: '2024-07-12' },
+              { order: 16, title: '', name: '', updated_at: '2024-07-12' },
+            ],
+          });
+        }
+        return json({}, { status: 404 });
+      };
+
+      const chapters = await plugin.fetchAllChapters(
+        7675,
+        'beastmaster-my-information-is-updated-daily',
+      );
+      assert.deepEqual(
+        chapters.map(c => c.name),
+        [
+          'Chapter 1: Awakening Ceremony',
+          'Chapter 2: Choose a pet (Part 1)',
+          'Chapter 5: 100 Years Later',
+          'Chapter 1 The People of Chongyang',
+          'Chapter 4: Saving the Day',
+          '#157 New evolutionary route',
+          'Ch. 12 Awakening',
+          '12. Awakening',
+          '第155章 蚊灾',
+          'Chapter 16',
+        ],
+      );
+    });
+  });
+
+  describe('JSON Turnstile/captcha and rate-limit handling (#2188)', () => {
+    it('throws Captcha immediately and enters cooldown for JSON Turnstile error', async () => {
+      handler = url =>
+        url.includes('/api/reader/get')
+          ? json({ success: false, error: 'Turnstile challenge required' })
+          : json({ user: null });
+
+      await assert.rejects(
+        () => plugin.parseChapter(CHAPTER_PATH),
+        err => {
+          assert.equal(err.code, PLUGIN_CAPTCHA);
+          assert.match(err.message, /WebView/);
+          return true;
+        },
+      );
+      assert.equal(count('/api/reader/get'), 1);
+      assert.equal(count('/api/auth/get-session'), 0);
+
+      await assert.rejects(
+        () => plugin.parseChapter(CHAPTER_PATH_2),
+        err => err.code === PLUGIN_CAPTCHA,
+      );
+      assert.equal(count('/api/reader/get'), 1);
+    });
+
+    it('throws Captcha for require_turnstile or captcha flags in JSON response', async () => {
+      for (const payload of [
+        { success: false, require_turnstile: true },
+        { success: false, captcha: true },
+      ]) {
+        plugin.blockedError = null;
+        handler = url =>
+          url.includes('/api/reader/get') ? json(payload) : json({});
+        await assert.rejects(
+          () => plugin.parseChapter(CHAPTER_PATH),
+          err => err.code === PLUGIN_CAPTCHA,
+        );
+      }
+    });
+
+    it('throws RateLimited with status 429 and enters cooldown for JSON rate-limit errors', async () => {
+      for (const error of ['Too many requests', 'Rate limit exceeded']) {
+        plugin.blockedError = null;
+        const before = calls.length;
+        handler = url =>
+          url.includes('/api/reader/get')
+            ? json(
+                { success: false, error },
+                { headers: { 'retry-after': '45' } },
+              )
+            : json({});
+        await assert.rejects(
+          () => plugin.parseChapter(CHAPTER_PATH),
+          err => {
+            assert.equal(err.code, PLUGIN_RATE_LIMITED);
+            assert.equal(err.status, 429);
+            assert.match(err.message, /45s/);
+            return true;
+          },
+        );
+        assert.equal(calls.length - before, 1);
+
+        await assert.rejects(
+          () => plugin.parseChapter(CHAPTER_PATH_2),
+          err => err.code === PLUGIN_RATE_LIMITED,
+        );
+        assert.equal(calls.length - before, 1);
+      }
+    });
+  });
+
+  describe('search pagination and defensive array guards (#2075)', () => {
+    it('passes page numbers and query text and handles missing series array safely', async () => {
+      plugin.buildId = 'build-1';
+      handler = url => {
+        if (url.includes('page=1')) {
+          return json({
+            pageProps: {
+              series: [
+                {
+                  raw_id: 10,
+                  slug: 'naruto-1',
+                  data: {
+                    title: 'Naruto 1',
+                    image: 'https://example.com/1.jpg',
+                  },
+                },
+              ],
+            },
+          });
+        }
+        if (url.includes('page=2')) {
+          return json({
+            pageProps: {
+              series: [
+                {
+                  raw_id: 20,
+                  slug: 'naruto-2',
+                  data: {
+                    title: 'Naruto 2',
+                    image: 'https://example.com/2.jpg',
+                  },
+                },
+              ],
+            },
+          });
+        }
+        if (url.includes('page=99')) {
+          return json({ pageProps: {} });
+        }
+        return json({}, { status: 404 });
+      };
+
+      const p1 = await plugin.searchNovels('Naruto', 1);
+      const p2 = await plugin.searchNovels('Naruto', 2);
+      const p99 = await plugin.searchNovels('Naruto', 99);
+
+      assert.deepEqual(
+        p1.map(n => n.name),
+        ['Naruto 1'],
+      );
+      assert.deepEqual(
+        p2.map(n => n.name),
+        ['Naruto 2'],
+      );
+      assert.deepEqual(p99, []);
+      assert.ok(
+        calls.some(u => u.includes('page=1') && u.includes('text=Naruto')),
+      );
+      assert.ok(
+        calls.some(u => u.includes('page=2') && u.includes('text=Naruto')),
+      );
     });
   });
 });

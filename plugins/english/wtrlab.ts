@@ -18,7 +18,14 @@ const SESSION_NOTE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_RATE_LIMIT_WAIT_MS = 60 * 1000;
 const CHALLENGE_COOLDOWN_MS = 15 * 1000;
 const ENC_KEY_STORAGE_KEY = 'wtrlab_enc_key';
-const GLOSSARY_TOKEN_RE = /(?:wtr-lab\s+)?※([0-9]+)[⛬〓]/g;
+const GLOSSARY_TOKEN_RE = /(?:wtr-lab\s+)?※\s*([0-9]+)\s*[⛬〓]/g;
+const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+const GLOSSARY_WILDCARD_PUNCT_RE = /[.·\-?？。]/g;
+const GLOSSARY_UNDERSCORE_RUN_RE = /_+/g;
+const CHAPTER_NUMBER_PREFIX_RE =
+  /^(?:(?:chapter|ch\.?)\s*\d+|#\s*\d+\b|\d+\s*(?:[.:–—-]|$)|第\s*\d+\s*[章话回节])/i;
+const CAPTCHA_ERROR_RE = /\b(?:turnstile|captcha|cloudflare)\b/i;
+const RATE_LIMIT_ERROR_RE = /\b(?:rate[\s-]?limit|too many requests)\b/i;
 const IMAGE_TAG_RE = /\[\s*image\s*\]/i;
 const IMAGE_SPLIT_RE = /(\[\s*image\s*\])/gi;
 const IMAGE_EXACT_RE = /^\[\s*image\s*\]$/i;
@@ -67,6 +74,213 @@ function escapeHtml(str: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function isAsciiAlnum(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122)
+  );
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isInsideHtmlTag(str: string, index: number): boolean {
+  const lastLt = str.lastIndexOf('<', index);
+  return lastLt !== -1 && lastLt > str.lastIndexOf('>', index);
+}
+
+function formatChapterName(
+  order: number | undefined,
+  rawTitle: string,
+): string {
+  const title = rawTitle.trim();
+  const hasOrder = typeof order === 'number' && Number.isFinite(order);
+  if (!title) return hasOrder ? `Chapter ${order}` : 'Chapter';
+  if (hasOrder && !CHAPTER_NUMBER_PREFIX_RE.test(title)) {
+    return `Chapter ${order}: ${title}`;
+  }
+  return title;
+}
+
+type GlossaryPattern = {
+  regex: RegExp;
+  en: string;
+  isChinese: boolean;
+  literal: string | null;
+  priority: number;
+};
+
+type GlossarySpan = {
+  start: number;
+  end: number;
+  en: string;
+  isChinese: boolean;
+  priority: number;
+};
+
+function createGlossaryApplier(
+  glossaryData?: ChapterContent['glossary_data'],
+  patches?: ChapterContent['patch'],
+): (str: string, escapeHtmlFlag?: boolean) => string {
+  const dictionary: string[] = [];
+  const rawPatterns: GlossaryPattern[] = [];
+  const seenVariants = new Set<string>();
+
+  const registerRaw = (
+    rawEn: unknown,
+    rawZh: unknown,
+    priority: number,
+  ): void => {
+    const en = typeof rawEn === 'string' ? rawEn.trim() : '';
+    const zh = typeof rawZh === 'string' ? rawZh : '';
+    if (!en || !zh) return;
+
+    const parts = zh.split('|');
+    for (const part of parts) {
+      const cleaned = part
+        .trim()
+        .replace(/^_+|_+$/g, '')
+        .trim();
+      if (!cleaned || cleaned === en) continue;
+      if (seenVariants.has(cleaned)) continue;
+      seenVariants.add(cleaned);
+
+      const isChinese = CJK_RE.test(cleaned);
+      const normalized = cleaned.replace(GLOSSARY_WILDCARD_PUNCT_RE, '_');
+      const hasWildcard = normalized.indexOf('_') !== -1;
+      const pattern = hasWildcard
+        ? escapeRegExp(normalized).replace(
+            GLOSSARY_UNDERSCORE_RUN_RE,
+            m => `.{0,${m.length}}`,
+          )
+        : escapeRegExp(cleaned);
+      const literal = !hasWildcard && isChinese ? cleaned : null;
+
+      try {
+        rawPatterns.push({
+          regex: new RegExp(pattern, isChinese ? 'g' : 'gi'),
+          en,
+          isChinese,
+          literal,
+          priority,
+        });
+      } catch {
+        // Skip malformed glossary patterns rather than breaking chapter load.
+      }
+    }
+  };
+
+  if (Array.isArray(glossaryData?.terms)) {
+    for (let i = 0; i < glossaryData.terms.length; i++) {
+      const term = glossaryData.terms[i];
+      const en = typeof term?.[0] === 'string' ? term[0].trim() : '';
+      dictionary.push(en);
+      registerRaw(en, term?.[1], i);
+    }
+  }
+
+  if (Array.isArray(patches)) {
+    const basePriority = dictionary.length;
+    for (let i = 0; i < patches.length; i++) {
+      const patch = patches[i];
+      registerRaw(patch?.en, patch?.zh, basePriority + i);
+    }
+  }
+
+  return (str: string, escapeHtmlFlag = false): string => {
+    if (!str || (dictionary.length === 0 && rawPatterns.length === 0)) {
+      return str;
+    }
+
+    const spans: GlossarySpan[] = [];
+
+    if (dictionary.length > 0 && str.indexOf('※') !== -1) {
+      GLOSSARY_TOKEN_RE.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      let count = 0;
+      while ((match = GLOSSARY_TOKEN_RE.exec(str)) !== null && ++count <= 200) {
+        const replacement = dictionary[parseInt(match[1], 10)];
+        if (replacement) {
+          spans.push({
+            start: match.index,
+            end: match.index + match[0].length,
+            en: replacement,
+            isChinese: true,
+            priority: -1,
+          });
+        }
+        if (match[0].length === 0) GLOSSARY_TOKEN_RE.lastIndex++;
+      }
+    }
+
+    for (const entry of rawPatterns) {
+      if (entry.literal && str.indexOf(entry.literal) === -1) continue;
+      entry.regex.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      let count = 0;
+      while ((match = entry.regex.exec(str)) !== null && ++count <= 200) {
+        const matched = match[0];
+        const start = match.index;
+        const end = start + matched.length;
+        if (matched.length === 0) {
+          entry.regex.lastIndex++;
+          continue;
+        }
+        if (!entry.isChinese) {
+          if (start > 0 && isAsciiAlnum(str.charCodeAt(start - 1))) continue;
+          if (end < str.length && isAsciiAlnum(str.charCodeAt(end))) continue;
+          if (isInsideHtmlTag(str, start)) continue;
+        }
+        spans.push({
+          start,
+          end,
+          en: entry.en,
+          isChinese: entry.isChinese,
+          priority: entry.priority,
+        });
+      }
+    }
+
+    if (spans.length === 0) return str;
+
+    spans.sort(
+      (a, b) =>
+        a.start - b.start ||
+        b.end - b.start - (a.end - a.start) ||
+        a.priority - b.priority,
+    );
+
+    let out = '';
+    let cursor = 0;
+    let prevWasMatch = false;
+
+    for (const span of spans) {
+      if (span.start < cursor) continue;
+      if (span.start > cursor) {
+        out += str.slice(cursor, span.start);
+        const prevCode = str.charCodeAt(span.start - 1);
+        if (isAsciiAlnum(prevCode) || prevCode === 44) {
+          out += ' ';
+        }
+      } else if (prevWasMatch) {
+        out += ' ';
+      }
+      const resolved = resolveTokens(span.en, false);
+      out += escapeHtmlFlag ? escapeHtml(resolved) : resolved;
+      cursor = span.end;
+      prevWasMatch = true;
+    }
+
+    if (cursor < str.length) {
+      out += str.slice(cursor);
+    }
+
+    return out;
+  };
 }
 
 function resolveTokens(
@@ -605,18 +819,19 @@ class WTRLAB implements Plugin.PluginBase {
       const recentNovel: JsonNovel = await response.json();
 
       // Parse novels from JSON
-      const novels: Plugin.NovelItem[] = recentNovel.data.map(
-        (datum: Datum) => ({
-          name: resolveTokens(datum.serie.data.title || datum.serie.slug || ''),
-          cover: datum.serie.data.image,
-          path:
-            this.sourceLang +
-              'serie-' +
-              datum.serie.raw_id +
-              '/' +
-              datum.serie.slug || '',
-        }),
-      );
+      const recentData = Array.isArray(recentNovel?.data)
+        ? recentNovel.data
+        : [];
+      const novels: Plugin.NovelItem[] = recentData.map((datum: Datum) => ({
+        name: resolveTokens(datum.serie.data.title || datum.serie.slug || ''),
+        cover: datum.serie.data.image,
+        path:
+          this.sourceLang +
+            'serie-' +
+            datum.serie.raw_id +
+            '/' +
+            datum.serie.slug || '',
+      }));
 
       return novels;
     } else {
@@ -643,9 +858,12 @@ class WTRLAB implements Plugin.PluginBase {
       }
 
       const json = await response.json();
+      const series = Array.isArray(json?.pageProps?.series)
+        ? json.pageProps.series
+        : [];
       const seenIds = new Set();
 
-      const novels: Plugin.NovelItem[] = json.pageProps.series
+      const novels: Plugin.NovelItem[] = series
         .filter((novel: Datum) => {
           if (seenIds.has(novel.raw_id)) {
             return false;
@@ -675,9 +893,9 @@ class WTRLAB implements Plugin.PluginBase {
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
-    const body = await this.fetchSite(this.site + novelPath).then(res =>
-      res.text(),
-    );
+    const body = await this.fetchSite(
+      resolveSiteUrl(this.site, novelPath),
+    ).then(res => res.text());
     const loadedCheerio = parseHTML(body);
 
     const baggage = loadedCheerio('meta[name="baggage"]').attr('content');
@@ -881,7 +1099,7 @@ class WTRLAB implements Plugin.PluginBase {
         combined = new Uint8Array(ciphertext.length + tag.length);
 
       // Make the ciphertext + tag format expected for decryption
-      combined.set(ciphertext), combined.set(tag, ciphertext.length);
+      (combined.set(ciphertext), combined.set(tag, ciphertext.length));
 
       // Decrypt with encKey
       // Convert the key to bytes (first 32 characters of encKey)
@@ -1034,7 +1252,7 @@ class WTRLAB implements Plugin.PluginBase {
     this.assertNotCoolingDown();
     await this.paceChapterFetch();
     this.assertNotCoolingDown();
-    const url = this.site + chapterPath;
+    const url = resolveSiteUrl(this.site, chapterPath);
     let rawId: number | null = null;
     let chapterNo: number | null = null;
     let loadedCheerio = null;
@@ -1124,6 +1342,38 @@ class WTRLAB implements Plugin.PluginBase {
 
       parsedJson = candidate;
 
+      const detail = [candidate.error, candidate.message, candidate.code]
+        .filter(
+          (v): v is string => typeof v === 'string' && v.trim().length > 0,
+        )
+        .join(' — ');
+      if (
+        candidate.require_turnstile ||
+        candidate.turnstile ||
+        candidate.captcha ||
+        CAPTCHA_ERROR_RE.test(detail)
+      ) {
+        throw this.block(
+          createPluginError(PluginError.Captcha, {
+            status: apiResponse.status,
+            url: apiResponse.url || undefined,
+            message: `${PluginError.Captcha}${detail ? ` (${detail})` : ''}. Please open the plugin in WebView to solve the challenge, then try again.`,
+          }),
+          CHALLENGE_COOLDOWN_MS,
+        );
+      }
+      if (RATE_LIMIT_ERROR_RE.test(detail)) {
+        const waitMs = retryAfterMs(apiResponse.headers.get('retry-after'));
+        throw this.block(
+          createPluginError(PluginError.RateLimited, {
+            status: 429,
+            url: apiResponse.url || undefined,
+            message: `${PluginError.RateLimited} Wait about ${Math.ceil(waitMs / 1000)}s before retrying.`,
+          }),
+          waitMs,
+        );
+      }
+
       if (!apiResponse.ok) {
         attemptLog.push(
           `"${type}": HTTP ${apiResponse.status}${
@@ -1177,21 +1427,15 @@ class WTRLAB implements Plugin.PluginBase {
     }
 
     let chapterContent: string | string[] | { error: string } = content.body;
-    const chapterGlossary: ChapterContent['glossary_data'] | undefined =
-      content.glossary_data;
-    const dictionary = chapterGlossary?.terms?.map(t => t[0]) || [];
-    const applyGlossary = (str: string): string =>
-      dictionary.length > 0
-        ? str.replace(
-            GLOSSARY_TOKEN_RE,
-            (m: string, index: string) => dictionary[parseInt(index)] || m,
-          )
-        : str;
+    const applyGlossary = createGlossaryApplier(
+      content.glossary_data,
+      content.patch,
+    );
 
     let chapterTitle: string | undefined =
       parsedJson?.chapter?.title || content.title;
     if (chapterTitle) {
-      chapterTitle = applyGlossary(resolveTokens(chapterTitle, true));
+      chapterTitle = applyGlossary(resolveTokens(chapterTitle, true), true);
     }
 
     let htmlString = '';
@@ -1256,7 +1500,7 @@ class WTRLAB implements Plugin.PluginBase {
     let hasBody = false;
     for (let text of paragraphs) {
       if (typeof text !== 'string') continue;
-      text = applyGlossary(resolveTokens(text, true));
+      text = applyGlossary(resolveTokens(text, true), true);
 
       if (IMAGE_TAG_RE.test(text)) {
         const parts = text.split(IMAGE_SPLIT_RE);
@@ -1342,10 +1586,9 @@ class WTRLAB implements Plugin.PluginBase {
 
         const batchChapters: Plugin.ChapterItem[] = chapters.map(
           (apiChapter: ApiChapter) => ({
-            name: resolveTokens(
-              apiChapter.title ||
-                apiChapter.name ||
-                `Chapter ${apiChapter.order}`,
+            name: formatChapterName(
+              apiChapter.order,
+              resolveTokens(apiChapter.title || apiChapter.name || ''),
             ),
             path: `${this.sourceLang}serie-${rawId}/${slug}/chapter-${apiChapter.order}`,
             releaseTime: apiChapter.updated_at?.substring(0, 10),
@@ -2479,6 +2722,7 @@ type ChapterContent = {
   glossary_data?: {
     terms: string[][];
   };
+  patch?: { en?: string; zh?: string; tlr?: string }[];
 };
 
 type SerieData = {
