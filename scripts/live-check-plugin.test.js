@@ -7,6 +7,7 @@ import {
   loadPluginInstance,
   parseCliArgs,
   suggestMatchingPluginPaths,
+  validateParseNovelResult,
 } from './live-check-plugin.js';
 
 describe('live-check-plugin path suggestions', () => {
@@ -75,6 +76,45 @@ describe('live-check-plugin path suggestions', () => {
     } finally {
       await fs.rm(emptyDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('validateParseNovelResult', () => {
+  it('returns null when novel path, name, and chapters are valid', () => {
+    assert.equal(
+      validateParseNovelResult(
+        { path: '/novel/foo/', name: 'Foo' },
+        '/novel/foo/',
+        [{ name: 'Ch 1', path: '/novel/foo/ch/1' }],
+      ),
+      null,
+    );
+  });
+
+  it('rejects mutated SourceNovel.path values', () => {
+    const err = validateParseNovelResult(
+      { path: 'novel/foo', name: 'Foo' },
+      '/novel/foo/',
+      [{ name: 'Ch 1', path: '/novel/foo/ch/1' }],
+    );
+    assert.ok(err && err.includes('path mismatch'));
+  });
+
+  it('rejects missing name or empty chapter list', () => {
+    assert.equal(
+      validateParseNovelResult({ path: 'novel/foo' }, 'novel/foo', [
+        { name: 'Ch 1', path: 'novel/foo/ch/1' },
+      ]),
+      'Missing novel name',
+    );
+    assert.equal(
+      validateParseNovelResult(
+        { path: 'novel/foo', name: 'Foo' },
+        'novel/foo',
+        [],
+      ),
+      'No chapters returned',
+    );
   });
 });
 
