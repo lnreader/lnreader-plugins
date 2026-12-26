@@ -42,8 +42,19 @@ function loadPlugin(fetchApi) {
     '@libs/fetch': { fetchApi },
     '@libs/storage': { storage: { get: () => undefined } },
     '@libs/filterInputs': { FilterTypes: {} },
-    '@libs/novelStatus': { NovelStatus: {} },
+    '@libs/novelStatus': {
+      NovelStatus: {
+        Unknown: 'Unknown',
+        Ongoing: 'Ongoing',
+        Completed: 'Completed',
+      },
+    },
     '@libs/isAbsoluteUrl': { isUrlAbsolute: value => /^https?:/.test(value) },
+    '@libs/pluginError': {
+      PluginError: { InvalidResponse: 'InvalidResponse' },
+      createPluginError: (code, { message }) =>
+        Object.assign(new Error(message), { code }),
+    },
   };
   runInNewContext(code, {
     exports,
@@ -329,5 +340,217 @@ for (const status of [403, 503, 500]) {
       assert.equal(error.response, failed);
       return true;
     });
+  });
+}
+
+// Royal Road serves a legacy design and a redesign of the same pages. These
+// are cut down from the pages it sent on 2026-12-23.
+const chaptersScript =
+  '<script>window.chapters = [{"id":7,"volumeId":null,"title":"One","date":"2018-10-28T21:34:43Z","order":0,"url":"/fiction/1/a-book/chapter/7/one"}];' +
+  'window.volumes = [];</script>';
+const cover = size => `https://www.royalroadcdn.com/public/${size}/1.webp`;
+const pages = {
+  legacy: {
+    size: 'covers-full',
+    list: `<div class="row fiction-list-item"><figure class="text-center"><a href="/fiction/1/a-book">
+      <img data-type="cover" alt="A Book" src="${cover('covers-full')}"></img></a></figure>
+      <h2 class="fiction-title"><a href="/fiction/1/a-book">A Book</a></h2></div>
+      <div class="row fiction-list-item"><figure class="text-center"><a href="/fiction/2/b-book">
+      <img data-type="cover" alt="B Book" src="/dist/img/nocover-new-min.png"></img></a></figure></div>`,
+    empty:
+      '<div class="search-item"><h4>No results matching these criteria were found</h4></div>',
+    novel: `<img class="thumbnail inline-block" data-type="cover" src="${cover('covers-full')}">
+      <h1 class="font-white">A Book</h1><a href="/profile/9">Someone</a>
+      <span class="label label-default label-sm">Original</span>
+      <span class="label label-default label-sm"> COMPLETED </span>
+      <span class="tags"><a class="label" href="/fictions/search?tagsAdd=loop">Time Loop</a>
+      <a class="label" href="/fictions/search?tagsAdd=magic">Magic</a></span>
+      <div class="description"><div class="hidden-content"><p>First.</p><p>Second.</p></div></div>
+      <span>Statistics</span>${chaptersScript}`,
+    chapter: `<div class="chapter-inner chapter-content"><p>Text.</p></div>
+      <div class="portlet solid author-note-portlet"><div class="author-note"><p>A note.</p></div></div>`,
+  },
+  redesign: {
+    size: 'covers-large',
+    list: [
+      ['1/a-book', 'A Book', cover('covers-large')],
+      ['2/b-book', 'B Book', '/dist/img/nocover-new-min.png'],
+    ]
+      .map(
+        ([path, name, src]) =>
+          `<div class="fiction-card-expanded" data-rr-expanded-fic-card>${`<a href="/fiction/${path}?utm_source=search&amp;utm_medium=fiction-search"><img data-type="cover" alt="${name}" src="${src}" /></a>`.repeat(2)}
+          <h2><a href="/fiction/${path}?utm_source=search">${name}</a></h2><a href="/profile/9">by Someone</a></div>`,
+      )
+      .join(''),
+    empty:
+      '<h3>No results found</h3><p>No results matching these criteria were found. Try adjusting your search parameters.</p>',
+    novel: `${chaptersScript}<img data-type="cover" src="${cover('covers-large')}" />
+      <h1 class="inline">A Book</h1><span>by</span><a href="/profile/9">Someone</a>
+      <div><span class="rounded-full">Original</span><span class="rounded-full">COMPLETED</span>
+      <a href="/fictions/search?tagsAdd=loop">Time Loop</a><label><input type="checkbox" /></label>
+      <a href="/fictions/search?tagsAdd=magic">Magic</a></div>
+      <div data-rr-accordion-trigger>About Fiction</div>
+      <div><div data-rr-show-more-content="true"><p>First.</p><p>Second.</p></div></div>
+      <div data-rr-accordion-trigger>Reviews</div><img data-type="cover" src="/other.png" />
+      <div data-rr-show-more-content="true"><p>A review.</p></div>`,
+    chapter: `<div class="chapter-inner chapter-content text-on-surface"><p>Text.</p></div>
+      <div class="rounded-sm author-note-card p-4"><div class="author-note"><p>A note.</p></div></div>`,
+  },
+};
+const pluginFor = html => loadPlugin(async () => response(html)).plugin;
+// Values made inside the VM have other prototypes, which deepEqual rejects.
+const plain = value => JSON.parse(JSON.stringify(value));
+const unreadable = { code: 'InvalidResponse' };
+
+for (const [design, page] of Object.entries(pages)) {
+  test(`${design} design: list and search give each novel once, in order`, async () => {
+    const expected = [
+      { path: 'fiction/1', name: 'A Book', cover: cover(page.size) },
+      {
+        path: 'fiction/2',
+        name: 'B Book',
+        cover: 'https://www.royalroad.com/dist/img/nocover-new-min.png',
+      },
+    ];
+    const plugin = pluginFor(page.list);
+    assert.deepEqual(plain(await plugin.searchNovels('book', 1)), expected);
+    assert.deepEqual(
+      plain(await plugin.popularNovels(1, { filters: {} })),
+      expected,
+    );
+  });
+
+  test(`${design} design: a search without matches is an empty list`, async () => {
+    const plugin = pluginFor(page.empty);
+    assert.deepEqual(plain(await plugin.searchNovels('zz', 1)), []);
+  });
+
+  test(`${design} design: a novel keeps its details and chapters`, async () => {
+    const chapters = [
+      {
+        name: 'One',
+        path: 'fiction/1/chapter/7',
+        releaseTime: '2018-10-28T21:34:43Z',
+        chapterNumber: 0,
+      },
+    ];
+    const plugin = pluginFor(page.novel);
+    assert.deepEqual(plain(await plugin.parseNovel('fiction/1')), {
+      path: 'fiction/1',
+      name: 'A Book',
+      author: 'Someone',
+      cover: cover(page.size),
+      genres: 'Time Loop, Magic',
+      summary: 'First.\n\nSecond.',
+      status: 'Completed',
+      chapters,
+      totalPages: 1,
+    });
+    assert.deepEqual(plain(await plugin.parsePage('fiction/1', '1')), {
+      chapters,
+    });
+  });
+
+  test(`${design} design: a novel without a cover opens with the site's placeholder`, async () => {
+    const placeholder = '/dist/img/nocover-new-min.png';
+    const html = page.novel.replace(cover(page.size), placeholder);
+    assert.notEqual(html, page.novel);
+    const novel = await pluginFor(html).parseNovel('fiction/1');
+    assert.equal(novel.cover, 'https://www.royalroad.com' + placeholder);
+    assert.equal(novel.summary, 'First.\n\nSecond.');
+  });
+
+  test(`${design} design: a chapter has its text and the author's note`, async () => {
+    const text = await pluginFor(page.chapter).parseChapter('fiction/1');
+    assert.match(text, /<p>Text\.<\/p>/);
+    assert.match(text, /author-note-after.*A note\./s);
+  });
+
+  test(`${design} design: a novel page missing a detail is refused`, async () => {
+    for (const [part, name] of [
+      [/<h1.*?<\/h1>/, 'title'],
+      [/<img[^>]*>/g, 'cover'],
+      [/<span[^>]*>\s*(Original|COMPLETED)\s*<\/span>/g, 'status'],
+      [/class="description"|data-rr-show-more-content="true"/g, 'summary'],
+      [/window\.chapters/, 'chapter list'],
+    ]) {
+      const html = page.novel.replace(part, '');
+      assert.notEqual(html, page.novel);
+      await assert.rejects(pluginFor(html).parseNovel('fiction/1'), error => {
+        assert.equal(error.code, unreadable.code);
+        assert.ok(error.message.includes(name), error.message);
+        return true;
+      });
+    }
+  });
+}
+
+test('a page with none of the expected content is refused everywhere', async () => {
+  const plugin = pluginFor('<h1>Royal Road</h1><p>Be right back.</p>');
+  await assert.rejects(plugin.popularNovels(1, { filters: {} }), unreadable);
+  await assert.rejects(plugin.searchNovels('book', 1), unreadable);
+  await assert.rejects(plugin.parseNovel('fiction/1'), unreadable);
+  await assert.rejects(plugin.parsePage('fiction/1', '1'), unreadable);
+  await assert.rejects(plugin.parseChapter('fiction/1'), unreadable);
+});
+
+const summaries = {
+  legacy: body =>
+    `<div class="description">
+      <input type="checkbox" id="showMore">
+      <div class="hidden-content">${body}</div>
+      <label for="showMore">Show more</label></div>`,
+  redesign: body => `<div data-rr-show-more-content="true">${body}</div>`,
+};
+const containers = {
+  legacy: /<div class="description">.*?<\/div><\/div>/,
+  redesign: /<div data-rr-show-more-content="true">.*?<\/div>/,
+};
+
+for (const [design, page] of Object.entries(pages)) {
+  test(`${design} design: a summary with nested divs is kept whole`, async () => {
+    for (const [body, summary] of [
+      [
+        '<p>Intro.</p><div><div>Spoiler.</div></div><p>Rest.</p>',
+        'Intro.\n\nSpoiler.\n\nRest.',
+      ],
+      ['Intro.<div>Spoiler.</div>Rest.', 'Intro.\n\nSpoiler.\n\nRest.'],
+      ['<div></div><p>Rest.</p>', 'Rest.'],
+    ]) {
+      const html = page.novel.replace(containers[design], () =>
+        summaries[design](body),
+      );
+      assert.notEqual(html, page.novel);
+      const novel = await pluginFor(html).parseNovel('fiction/1');
+      assert.equal(novel.summary, summary);
+    }
+  });
+
+  test(`${design} design: a chapter needs text or an image`, async () => {
+    const hidden = '<style>\n  .x1{\n  display: none;\n  }</style>';
+    const chapter = body =>
+      pluginFor(
+        hidden + page.chapter.replace('<p>Text.</p>', body),
+      ).parseChapter('fiction/1');
+    for (const body of [
+      '',
+      ' <p> &nbsp; </p><div><br></div> ',
+      '<p class="x1">Stolen from Royal Road.</p>',
+      '<style>.a { color: red; }</style><script>var a = 1;</script>',
+    ]) {
+      await assert.rejects(chapter(body), error => {
+        assert.equal(error.code, unreadable.code);
+        assert.match(error.message, /chapter text/);
+        return true;
+      });
+    }
+    assert.match(
+      await chapter('<p><img src="/map.png"></p>'),
+      /<img src="\/map\.png">/,
+    );
+    assert.match(
+      await chapter('<style>.a { color: red; }</style><p>Text.</p>'),
+      /<p>Text\.<\/p>/,
+    );
   });
 }
