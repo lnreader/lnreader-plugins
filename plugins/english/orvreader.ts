@@ -5,6 +5,7 @@ import {
   checkResponse,
   createPluginError,
   PluginError,
+  type PluginErrorCode,
 } from '@libs/pluginError';
 import { load as loadCheerio } from 'cheerio';
 
@@ -89,21 +90,28 @@ class OrvReader implements Plugin.PluginBase {
    */
   private pageCache = new Map<string, { at: number; text: Promise<string> }>();
 
-  private async request(url: string) {
+  private async request(url: string, notFoundCode?: PluginErrorCode) {
     const response = await fetchApi(url);
-    return checkResponse(response);
+    // checkResponse classifies failures: a confirmed 404 becomes
+    // notFoundCode (when given), 429/503/403 keep their retry /
+    // WebView guidance instead of looking like a removed novel.
+    return checkResponse(response, { notFoundCode });
   }
 
   /** Response text of a site URL (cached for a minute). */
-  private pageText(url: string): Promise<string> {
-    const cached = this.pageCache.get(url);
+  private pageText(
+    url: string,
+    notFoundCode?: PluginErrorCode,
+  ): Promise<string> {
+    const key = notFoundCode ? `${url}#${notFoundCode}` : url;
+    const cached = this.pageCache.get(key);
     if (cached && Date.now() - cached.at < 60_000) return cached.text;
     const text = (async (): Promise<string> =>
-      (await this.request(url)).text())();
-    this.pageCache.set(url, { at: Date.now(), text });
+      (await this.request(url, notFoundCode)).text())();
+    this.pageCache.set(key, { at: Date.now(), text });
     // A failed fetch must not poison the cache for the next minute.
     text.catch(() => {
-      if (this.pageCache.get(url)?.text === text) this.pageCache.delete(url);
+      if (this.pageCache.get(key)?.text === text) this.pageCache.delete(key);
     });
     return text;
   }
@@ -163,24 +171,31 @@ class OrvReader implements Plugin.PluginBase {
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const book = this.parseNovelPath(novelPath);
     const $ = loadCheerio(
-      await this.pageText(`${this.site}/stories/${book.slug}/`),
+      await this.pageText(
+        `${this.site}/stories/${book.slug}/`,
+        PluginError.NovelNotFound,
+      ),
     );
     const summary = clean($('.synopsis p').first().text());
 
     // Chapter list from the site's own meta JSON: index + 1 is the
     // chapter number used in the read address (the sequel starts at
-    // index 552, i.e. chapter 553).
-    let entries: { index: number; title: string }[] = [];
+    // index 552, i.e. chapter 553). Fetch failures keep their own
+    // classification (only a confirmed 404 is NovelNotFound);
+    // malformed JSON is an invalid response, not a removed novel.
+    const chapterListText = await this.pageText(
+      `${this.site}/meta/${book.slug}.json`,
+      PluginError.NovelNotFound,
+    );
+    let entries: { index: number; title: string }[];
     try {
-      entries = JSON.parse(
-        await this.pageText(`${this.site}/meta/${book.slug}.json`),
-      );
+      entries = JSON.parse(chapterListText);
     } catch {
-      throw createPluginError(PluginError.NovelNotFound);
+      throw createPluginError(PluginError.InvalidResponse);
     }
-    const chapters: Plugin.ChapterItem[] = (
-      Array.isArray(entries) ? entries : []
-    )
+    if (!Array.isArray(entries))
+      throw createPluginError(PluginError.InvalidResponse);
+    const chapters: Plugin.ChapterItem[] = entries
       .filter(e => typeof e?.index === 'number' && e?.title)
       .map(e => ({
         name: clean(e.title),
@@ -230,7 +245,9 @@ class OrvReader implements Plugin.PluginBase {
     const [, slug, number] = match;
     const chapterUrl = `${this.site}/stories/${slug}/read/ch_${number}`;
 
-    const html = await (await this.request(chapterUrl)).text();
+    const html = await (
+      await this.request(chapterUrl, PluginError.ChapterNotFound)
+    ).text();
     const $ = loadCheerio(html);
     const article = $('article.orv_main').first();
     if (!article.length) throw createPluginError(PluginError.ChapterNotFound);
