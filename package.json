@@ -27,7 +27,7 @@
     "test:plugin-error": "node --test scripts/plugin-error.test.js",
     "test:live-check": "node --test scripts/live-check-plugin.test.js",
     "test:multisrc": "node --test scripts/generate-multisrc-plugins.test.js",
-    "test:scripts": "node --test \"scripts/*.test.js\"",
+    "test:scripts": "node --test scripts/*.test.js",
     "prepare": "husky"
   },
   "author": "LNReader",

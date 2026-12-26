@@ -29,11 +29,8 @@ jobs:
         uses: tj-actions/changed-files@v45
         with:
           files: |
-            plugins/**/*.ts
-            scripts/**/*.js
-            src/**/*
+            **/*.{js,cjs,mjs,ts,tsx}
             package.json
-            eslint.config.*
             tsconfig*.json
             .github/workflows/lint.yml
 

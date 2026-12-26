@@ -32,7 +32,7 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          if ! git diff --quiet "${BASE_SHA}...HEAD" -- 'src/'; then
+          if ! git diff --quiet "${BASE_SHA}...HEAD" -- 'src/' '.prettierrc*' '.prettierignore'; then
             npx --yes prettier@3.2.5 --check "./src/**/*.{ts,tsx,js,css}"
           fi
 
