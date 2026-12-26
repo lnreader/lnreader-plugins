@@ -3,6 +3,10 @@ name: Plugin Live Check
 on:
   pull_request:
     branches: [master]
+    paths:
+      - 'plugins/**/*.ts'
+      - '!plugins/**/*.broken.ts'
+      - '!plugins/multisrc/**'
   workflow_dispatch:
     inputs:
       plugin_path:
@@ -59,7 +63,7 @@ jobs:
 
       - name: Install Dependencies
         if: steps.targets.outputs.files != ''
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       # Multisrc-generated files (plugins/**/*[...].ts) are excluded above.
       # They're produced from plugins/multisrc/*/template.ts + sources.json,

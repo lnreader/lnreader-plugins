@@ -29,7 +29,12 @@ jobs:
           node-version: '24'
 
       - name: Check Code Formatting
-        run: npx --yes prettier@3.2.5 --check "./src/**/*.{ts,tsx,js,css}"
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if ! git diff --quiet "${BASE_SHA}...HEAD" -- 'src/'; then
+            npx --yes prettier@3.2.5 --check "./src/**/*.{ts,tsx,js,css}"
+          fi
 
       - name: Check Changed Plugin & Script Formatting
         env:
