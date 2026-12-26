@@ -27,6 +27,12 @@ jobs:
       - name: Get Changed Files
         id: changed-files
         uses: tj-actions/changed-files@v45
+        with:
+          files: |
+            **/*.{js,cjs,mjs,ts,tsx}
+            package.json
+            tsconfig*.json
+            .github/workflows/lint.yml
 
       - name: Setup Node.js
         if: steps.changed-files.outputs.any_changed == 'true'
@@ -37,7 +43,7 @@ jobs:
 
       - name: Install Dependencies
         if: steps.changed-files.outputs.any_changed == 'true'
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Run ESLint with Reviewdog
         if: steps.changed-files.outputs.any_changed == 'true'
@@ -86,5 +92,36 @@ jobs:
           mapfile -d '' -t changed_plugins < "${tmp_list}"
           if [ "${#changed_plugins[@]}" -gt 0 ]; then
             node scripts/typecheck-plugins.js -- "${changed_plugins[@]}"
+          fi
+
+      - name: Run Changed Script Unit Tests
+        if: github.event_name == 'pull_request' && steps.changed-files.outputs.any_changed == 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          declare -A seen=()
+          test_files=()
+          add_test() {
+            local candidate="$1"
+            if [ -f "${candidate}" ] && [ -z "${seen[${candidate}]+x}" ]; then
+              seen["${candidate}"]=1
+              test_files+=("${candidate}")
+            fi
+          }
+          while IFS= read -r -d '' file; do
+            case "${file}" in
+              plugins/*/*\[*\]*.ts|plugins/*.broken.ts|plugins/multisrc/*) ;;
+              plugins/*.ts)
+                base="$(basename "${file}" .ts)"
+                add_test "scripts/${base}.test.js"
+                ;;
+              scripts/plugin-error.test.js|scripts/live-check-plugin.test.js|scripts/typecheck-plugins.test.js|scripts/generate-multisrc-plugins.test.js) ;;
+              scripts/*.test.js)
+                add_test "${file}"
+                ;;
+            esac
+          done < <(git diff -z --name-only --diff-filter=ACMR "${BASE_SHA}...HEAD" -- 'plugins/**/*.ts' 'scripts/*.test.js')
+          if [ "${#test_files[@]}" -gt 0 ]; then
+            node --test -- "${test_files[@]}"
           fi
           
