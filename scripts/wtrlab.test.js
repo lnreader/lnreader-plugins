@@ -1,6 +1,6 @@
 // Run offline with: node --test scripts/wtrlab.test.js
 
-import { describe, it, beforeEach, afterEach } from 'node:test';
+import { describe, it, beforeEach, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -17,6 +17,9 @@ const require = createRequire(import.meta.url);
 const PLUGIN_CLOUDFLARE = 'Cloudflare is blocking requests. Try again later.';
 const PLUGIN_CAPTCHA = 'Captcha error, please open in webview';
 const PLUGIN_RATE_LIMITED = 'Too many requests (429). Please try again later.';
+const PLUGIN_NETWORK_ERROR =
+  'Could not reach site, please try to open in webview.';
+const PLUGIN_INVALID_RESPONSE = 'Invalid response from source.';
 const PLUGIN_EMPTY = 'No readable content was found.';
 
 const CHAPTER_PATH = 'en/serie-1/some-novel/chapter-1';
@@ -45,51 +48,71 @@ const json = (body, init = {}) =>
     headers: { 'content-type': 'application/json', ...(init.headers || {}) },
   });
 
-function encrypt(lines, key) {
+const hoistedKeyBundle = key =>
+  `let D=new TextEncoder;let e=D.encode("${key}".slice(0,32));crypto.subtle.importKey("raw",e,{name:"AES-GCM"},!1,["decrypt"]);`;
+
+function encrypt(payload, key) {
+  const isString = typeof payload === 'string';
+  const plaintext = isString ? payload : JSON.stringify(payload);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', Buffer.from(key), iv);
-  const ct = Buffer.concat([
-    cipher.update(JSON.stringify(lines), 'utf8'),
-    cipher.final(),
-  ]);
+  const ct = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const b64 = buf => buf.toString('base64');
-  return `arr:${b64(iv)}:${b64(cipher.getAuthTag())}:${b64(ct)}`;
+  return `${isString ? 'str' : 'arr'}:${b64(iv)}:${b64(cipher.getAuthTag())}:${b64(ct)}`;
 }
 
-async function loadPlugin() {
-  const result = await esbuild.build({
-    // The plugin's settings live in a storage singleton inside the bundle, so
-    // export it too for tests that need to set them.
-    stdin: {
-      contents: `import plugin from './plugins/english/wtrlab';
+let compiledBundlePromise;
+let compiledBundlePath;
+
+async function getCompiledBundlePath() {
+  if (!compiledBundlePromise) {
+    compiledBundlePromise = (async () => {
+      const result = await esbuild.build({
+        // The plugin's settings live in a storage singleton inside the bundle, so
+        // export it too for tests that need to set them.
+        stdin: {
+          contents: `import plugin from './plugins/english/wtrlab';
 import { storage } from '@libs/storage';
 export default plugin;
 export { storage };`,
-      resolveDir: REPO_ROOT,
-      loader: 'ts',
-    },
-    bundle: true,
-    platform: 'node',
-    format: 'cjs',
-    target: 'node22',
-    write: false,
-    logLevel: 'silent',
-    alias: {
-      '@libs': path.join(REPO_ROOT, 'src/libs'),
-      '@': path.join(REPO_ROOT, 'src'),
-    },
-  });
-  const tmpFile = path.join(
-    os.tmpdir(),
-    `wtrlab-test-${Date.now()}-${Math.random().toString(36).slice(2)}.cjs`,
-  );
-  await fs.writeFile(tmpFile, result.outputFiles[0].text, 'utf8');
-  try {
-    return require(tmpFile);
-  } finally {
-    delete require.cache[require.resolve(tmpFile)];
-    await fs.unlink(tmpFile).catch(() => undefined);
+          resolveDir: REPO_ROOT,
+          loader: 'ts',
+        },
+        bundle: true,
+        platform: 'node',
+        format: 'cjs',
+        target: 'node22',
+        write: false,
+        logLevel: 'silent',
+        alias: {
+          '@libs': path.join(REPO_ROOT, 'src/libs'),
+          '@': path.join(REPO_ROOT, 'src'),
+        },
+      });
+      const tmpFile = path.join(
+        os.tmpdir(),
+        `wtrlab-test-${process.pid}-${Date.now()}.cjs`,
+      );
+      await fs.writeFile(tmpFile, result.outputFiles[0].text, 'utf8');
+      compiledBundlePath = tmpFile;
+      return tmpFile;
+    })();
   }
+  return compiledBundlePromise;
+}
+
+after(async () => {
+  if (compiledBundlePath) {
+    delete require.cache[require.resolve(compiledBundlePath)];
+    await fs.unlink(compiledBundlePath).catch(() => undefined);
+    compiledBundlePath = undefined;
+  }
+});
+
+async function loadPlugin() {
+  const tmpFile = await getCompiledBundlePath();
+  delete require.cache[require.resolve(tmpFile)];
+  return require(tmpFile);
 }
 
 const inline = body => ({
@@ -463,7 +486,7 @@ describe('WTR-LAB chapter loading', () => {
         }
         if (url.endsWith('/_next/static/chunks/b.js?dpl=1')) {
           return mockResponse({
-            body: `let D=new TextEncoder;let e=D.encode("${key}".slice(0,32));crypto.subtle.importKey("raw",e,{name:"AES-GCM"},!1,["decrypt"]);`,
+            body: hoistedKeyBundle(key),
           });
         }
         return inner(url, init);
@@ -512,7 +535,7 @@ describe('WTR-LAB chapter loading', () => {
         }
         if (url.endsWith('/_next/static/chunks/reader.js')) {
           return mockResponse({
-            body: `let D=new TextEncoder;let e=D.encode("${key}".slice(0,32));crypto.subtle.importKey("raw",e,{name:"AES-GCM"},!1,["decrypt"]);`,
+            body: hoistedKeyBundle(key),
           });
         }
         if (url.includes('/_next/static/')) {
@@ -693,7 +716,7 @@ describe('WTR-LAB chapter loading', () => {
         }
         if (url.endsWith('/_next/static/chunks/app.js')) {
           return mockResponse({
-            body: `let D=new TextEncoder;let e=D.encode("${KEY}".slice(0,32));crypto.subtle.importKey("raw",e,{name:"AES-GCM"},!1,["decrypt"]);`,
+            body: hoistedKeyBundle(KEY),
           });
         }
         return json({ user: null });
@@ -706,13 +729,7 @@ describe('WTR-LAB chapter loading', () => {
 
     it('decrypts and translates str: encrypted chapter payloads', async () => {
       const KEY = 'd'.repeat(32);
-      const iv = crypto.randomBytes(12);
-      const cipher = crypto.createCipheriv('aes-256-gcm', Buffer.from(KEY), iv);
-      const ct = Buffer.concat([
-        cipher.update('Line one.\nLine two.', 'utf8'),
-        cipher.final(),
-      ]);
-      const payload = `str:${iv.toString('base64')}:${cipher.getAuthTag().toString('base64')}:${ct.toString('base64')}`;
+      const payload = encrypt('Line one.\nLine two.', KEY);
 
       handler = url => {
         if (url.includes('/api/reader/get')) return json(inline(payload));
@@ -726,7 +743,7 @@ describe('WTR-LAB chapter loading', () => {
         }
         if (url.endsWith('/_next/static/chunks/app.js')) {
           return mockResponse({
-            body: `let D=new TextEncoder;let e=D.encode("${KEY}".slice(0,32));crypto.subtle.importKey("raw",e,{name:"AES-GCM"},!1,["decrypt"]);`,
+            body: hoistedKeyBundle(KEY),
           });
         }
         return json({ user: null });
@@ -751,7 +768,7 @@ describe('WTR-LAB chapter loading', () => {
         }
         if (url.endsWith('/_next/static/chunks/app.js')) {
           return mockResponse({
-            body: `let D=new TextEncoder;let e=D.encode("${BAD_KEY}".slice(0,32));crypto.subtle.importKey("raw",e,{name:"AES-GCM"},!1,["decrypt"]);`,
+            body: hoistedKeyBundle(BAD_KEY),
           });
         }
         return json({ user: null });
@@ -1116,6 +1133,257 @@ describe('WTR-LAB chapter loading', () => {
       );
       assert.ok(
         calls.some(u => u.includes('page=2') && u.includes('text=Naruto')),
+      );
+    });
+  });
+
+  describe('code review regressions (standards & spec)', () => {
+    it('translate() throws PluginError.NetworkError with status without setting Cloudflare cooldown', async () => {
+      handler = url =>
+        url.includes('translate-pa.googleapis.com')
+          ? mockResponse({ status: 403, body: 'Forbidden' })
+          : json(inline(['Line.']));
+
+      await assert.rejects(
+        () => plugin.translate(['Line.']),
+        err => {
+          assert.equal(err.code, PLUGIN_NETWORK_ERROR);
+          assert.equal(err.status, 403);
+          assert.match(err.message, /Google Translate.*HTTP 403/i);
+          return true;
+        },
+      );
+      assert.equal(plugin.blockedError, null);
+    });
+
+    it('popularNovels() throws InvalidResponse when outer AJAX envelope is invalid', async () => {
+      plugin.buildId = 'build-1';
+
+      for (const recentBody of [{ success: false }, { success: true }]) {
+        handler = url =>
+          url.includes('/api/home/recent')
+            ? json(recentBody)
+            : json({}, { status: 404 });
+        await assert.rejects(
+          () =>
+            plugin.popularNovels(1, {
+              showLatestNovels: true,
+              filters: plugin.filters,
+            }),
+          err => err.code === PLUGIN_INVALID_RESPONSE,
+        );
+      }
+
+      handler = url =>
+        url.includes('/_next/data/build-1/en/novel-finder.json')
+          ? json({ error: 'unexpected' })
+          : json({}, { status: 404 });
+      await assert.rejects(
+        () =>
+          plugin.popularNovels(1, {
+            showLatestNovels: false,
+            filters: plugin.filters,
+          }),
+        err => err.code === PLUGIN_INVALID_RESPONSE,
+      );
+    });
+
+    it('detects SNAKE_CASE captcha/rate-limit codes and prose "rate limited" / "rate-limited"', async () => {
+      for (const payload of [
+        { success: false, code: 'TURNSTILE_REQUIRED' },
+        { success: false, code: 'CAPTCHA_REQUIRED' },
+      ]) {
+        plugin.blockedError = null;
+        handler = () => json(payload);
+        await assert.rejects(
+          () => plugin.parseChapter(CHAPTER_PATH),
+          err => err.code === PLUGIN_CAPTCHA,
+        );
+      }
+
+      for (const payload of [
+        { success: false, code: 'RATE_LIMITED' },
+        { success: false, code: 'TOO_MANY_REQUESTS' },
+        { success: false, error: 'Rate limited' },
+        { success: false, message: 'You are being rate-limited' },
+      ]) {
+        plugin.blockedError = null;
+        handler = () => json(payload);
+        await assert.rejects(
+          () => plugin.parseChapter(CHAPTER_PATH),
+          err => err.code === PLUGIN_RATE_LIMITED && err.status === 429,
+        );
+      }
+    });
+
+    it('does not false-positive as Captcha on healthy responses with turnstile metadata', async () => {
+      handler = url =>
+        url.includes('/api/reader/get')
+          ? json({
+              success: true,
+              turnstile: { required: false },
+              chapter: { title: 'Ch 1' },
+              data: { data: { title: 'Ch 1', body: ['OK'] } },
+            })
+          : json({});
+
+      const html = await plugin.parseChapter(CHAPTER_PATH);
+      assert.match(html, /<p>OK<\/p>/);
+      assert.equal(plugin.blockedError, null);
+    });
+
+    it('detects JSON Turnstile error returned from content_url', async () => {
+      handler = url => {
+        if (url.includes('/api/reader/get')) {
+          return json({
+            success: true,
+            chapter: { title: 'Chapter 1' },
+            content_url: '/api/content/1',
+          });
+        }
+        if (url.includes('/api/content/1')) {
+          return json({
+            success: false,
+            error: 'Please complete the Turnstile challenge',
+          });
+        }
+        return json({});
+      };
+
+      await assert.rejects(
+        () => plugin.parseChapter(CHAPTER_PATH),
+        err => err.code === PLUGIN_CAPTCHA,
+      );
+      assert.equal(count('/api/content/1'), 1);
+    });
+
+    it('skips pure-punctuation glossary aliases and preserves commas/spaces for trailing punctuation', async () => {
+      handler = url =>
+        url.includes('/api/reader/get')
+          ? json({
+              success: true,
+              chapter: { title: 'Chapter 1' },
+              data: {
+                data: {
+                  title: 'Chapter 1',
+                  body: ['the 异兽, which', 'His 冥眼 spun'],
+                  glossary_data: {
+                    terms: [
+                      ['BAD', '.|-|_|_._|？'],
+                      ['Strange Beast', '异兽。'],
+                      ['Dark Eye', '冥眼。'],
+                    ],
+                  },
+                },
+              },
+            })
+          : json({});
+
+      const html = await plugin.parseChapter(CHAPTER_PATH);
+      assert.equal(
+        html,
+        '<h3>Chapter 1</h3><p>the Strange Beast, which</p><p>His Dark Eye spun</p>',
+      );
+    });
+
+    it('preserves [image] placeholders, literal < prose, and HTML entities during glossary replacement', async () => {
+      handler = url =>
+        url.includes('/api/reader/get')
+          ? json({
+              success: true,
+              chapter: { title: 'Chapter 1' },
+              data: {
+                data: {
+                  title: 'Chapter 1',
+                  body: [
+                    '[image] look here',
+                    'Level < 10, foo appeared',
+                    '<a title="foo">foo</a>',
+                    'A &amp; B and amp',
+                  ],
+                  images: ['/img/1.png'],
+                  glossary_data: {
+                    terms: [
+                      ['Photo', 'image'],
+                      ['BAR', 'foo'],
+                      ['AMP', 'amp'],
+                    ],
+                  },
+                },
+              },
+            })
+          : json({});
+
+      const html = await plugin.parseChapter(CHAPTER_PATH);
+      assert.equal(
+        html,
+        '<h3>Chapter 1</h3><p><img src="https://wtr-lab.com/img/1.png" /> look here</p><p>Level < 10, BAR appeared</p><p><a title="foo">BAR</a></p><p>A &amp; B and AMP</p>',
+      );
+    });
+
+    it('preserves #157Title and CJK-punctuated chapter titles without double-prefixing', async () => {
+      handler = url =>
+        url.includes('/api/chapters/7675')
+          ? json({
+              chapters: [
+                { order: 157, title: '#157New evolutionary route' },
+                { order: 12, title: '12：Awakening' },
+                { order: 13, title: '13、Awakening' },
+              ],
+            })
+          : json({});
+
+      const chapters = await plugin.fetchAllChapters(7675, 'novel');
+      assert.deepEqual(
+        chapters.map(c => c.name),
+        ['12：Awakening', '13、Awakening', '#157New evolutionary route'],
+      );
+    });
+
+    it('avoids redundant storage.set writes when a persisted encryption key is unchanged', async () => {
+      const KEY = 'e'.repeat(32);
+      storage.set('wtrlab_enc_key', KEY);
+      let setCalls = 0;
+      const origSet = storage.set.bind(storage);
+      storage.set = (k, v) => {
+        if (k === 'wtrlab_enc_key') setCalls++;
+        return origSet(k, v);
+      };
+
+      handler = url => {
+        if (url.includes('/api/reader/get')) {
+          return json(inline(encrypt(['Secret line.'], KEY)));
+        }
+        if (url.includes('translate-pa.googleapis.com')) {
+          return json([['<a i=0>Secret line.</a>']]);
+        }
+        return json({});
+      };
+
+      try {
+        assert.match(await plugin.parseChapter(CHAPTER_PATH), /Secret line/);
+        assert.equal(setCalls, 0);
+      } finally {
+        storage.set = origSet;
+      }
+    });
+
+    it('does not throw TypeError when arr: decrypts to JSON null', async () => {
+      const KEY = 'f'.repeat(32);
+      storage.set('wtrlab_enc_key', KEY);
+      handler = url => {
+        if (url.includes('/api/reader/get')) {
+          return json(inline(encrypt(null, KEY)));
+        }
+        if (url.includes('translate-pa.googleapis.com')) {
+          return json([[]]);
+        }
+        return json({});
+      };
+
+      await assert.rejects(
+        () => plugin.parseChapter(CHAPTER_PATH),
+        err => err.code === PLUGIN_EMPTY,
       );
     });
   });

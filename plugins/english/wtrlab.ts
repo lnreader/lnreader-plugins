@@ -23,9 +23,10 @@ const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
 const GLOSSARY_WILDCARD_PUNCT_RE = /[.·\-?？。]/g;
 const GLOSSARY_UNDERSCORE_RUN_RE = /_+/g;
 const CHAPTER_NUMBER_PREFIX_RE =
-  /^(?:(?:chapter|ch\.?)\s*\d+|#\s*\d+\b|\d+\s*(?:[.:–—-]|$)|第\s*\d+\s*[章话回节])/i;
-const CAPTCHA_ERROR_RE = /\b(?:turnstile|captcha|cloudflare)\b/i;
-const RATE_LIMIT_ERROR_RE = /\b(?:rate[\s-]?limit|too many requests)\b/i;
+  /^(?:(?:chapter|ch\.?)\s*\d+|#\s*\d+|\d+\s*(?:[.:：、–—-]|$)|第\s*\d+\s*[章话回节])/i;
+const CAPTCHA_ERROR_RE = /(?:turnstile|captcha|cloudflare)/i;
+const RATE_LIMIT_ERROR_RE =
+  /(?:rate[\s_-]?limit(?:ed|ing)?|too[\s_-]+many[\s_-]+requests)/i;
 const IMAGE_TAG_RE = /\[\s*image\s*\]/i;
 const IMAGE_SPLIT_RE = /(\[\s*image\s*\])/gi;
 const IMAGE_EXACT_RE = /^\[\s*image\s*\]$/i;
@@ -90,7 +91,18 @@ function escapeRegExp(str: string): string {
 
 function isInsideHtmlTag(str: string, index: number): boolean {
   const lastLt = str.lastIndexOf('<', index);
-  return lastLt !== -1 && lastLt > str.lastIndexOf('>', index);
+  if (lastLt === -1 || lastLt <= str.lastIndexOf('>', index)) return false;
+  if (!/^<\/?[a-zA-Z]/.test(str.slice(lastLt))) return false;
+  return str.indexOf('>', lastLt) > index;
+}
+
+function isInsideHtmlEntity(str: string, start: number, end: number): boolean {
+  return (
+    start > 0 &&
+    str.charCodeAt(start - 1) === 38 &&
+    end < str.length &&
+    str.charCodeAt(end) === 59
+  );
 }
 
 function formatChapterName(
@@ -118,14 +130,13 @@ type GlossarySpan = {
   start: number;
   end: number;
   en: string;
-  isChinese: boolean;
   priority: number;
 };
 
 function createGlossaryApplier(
   glossaryData?: ChapterContent['glossary_data'],
   patches?: ChapterContent['patch'],
-): (str: string, escapeHtmlFlag?: boolean) => string {
+): (str: string) => string {
   const dictionary: string[] = [];
   const rawPatterns: GlossaryPattern[] = [];
   const seenVariants = new Set<string>();
@@ -141,24 +152,27 @@ function createGlossaryApplier(
 
     const parts = zh.split('|');
     for (const part of parts) {
-      const cleaned = part
+      const normalized = part
         .trim()
+        .replace(GLOSSARY_WILDCARD_PUNCT_RE, '_')
         .replace(/^_+|_+$/g, '')
         .trim();
-      if (!cleaned || cleaned === en) continue;
-      if (seenVariants.has(cleaned)) continue;
-      seenVariants.add(cleaned);
+      if (!normalized || normalized.replace(/_/g, '').trim().length === 0) {
+        continue;
+      }
+      if (normalized === en) continue;
+      if (seenVariants.has(normalized)) continue;
+      seenVariants.add(normalized);
 
-      const isChinese = CJK_RE.test(cleaned);
-      const normalized = cleaned.replace(GLOSSARY_WILDCARD_PUNCT_RE, '_');
+      const isChinese = CJK_RE.test(normalized);
       const hasWildcard = normalized.indexOf('_') !== -1;
       const pattern = hasWildcard
         ? escapeRegExp(normalized).replace(
             GLOSSARY_UNDERSCORE_RUN_RE,
             m => `.{0,${m.length}}`,
           )
-        : escapeRegExp(cleaned);
-      const literal = !hasWildcard && isChinese ? cleaned : null;
+        : escapeRegExp(normalized);
+      const literal = !hasWildcard && isChinese ? normalized : null;
 
       try {
         rawPatterns.push({
@@ -191,7 +205,7 @@ function createGlossaryApplier(
     }
   }
 
-  return (str: string, escapeHtmlFlag = false): string => {
+  return (str: string): string => {
     if (!str || (dictionary.length === 0 && rawPatterns.length === 0)) {
       return str;
     }
@@ -209,7 +223,6 @@ function createGlossaryApplier(
             start: match.index,
             end: match.index + match[0].length,
             en: replacement,
-            isChinese: true,
             priority: -1,
           });
         }
@@ -234,12 +247,12 @@ function createGlossaryApplier(
           if (start > 0 && isAsciiAlnum(str.charCodeAt(start - 1))) continue;
           if (end < str.length && isAsciiAlnum(str.charCodeAt(end))) continue;
           if (isInsideHtmlTag(str, start)) continue;
+          if (isInsideHtmlEntity(str, start, end)) continue;
         }
         spans.push({
           start,
           end,
           en: entry.en,
-          isChinese: entry.isChinese,
           priority: entry.priority,
         });
       }
@@ -269,8 +282,7 @@ function createGlossaryApplier(
       } else if (prevWasMatch) {
         out += ' ';
       }
-      const resolved = resolveTokens(span.en, false);
-      out += escapeHtmlFlag ? escapeHtml(resolved) : resolved;
+      out += escapeHtml(resolveTokens(span.en, false));
       cursor = span.end;
       prevWasMatch = true;
     }
@@ -452,6 +464,55 @@ class WTRLAB implements Plugin.PluginBase {
     return error;
   }
 
+  private blockRateLimited(res: Response): never {
+    const waitMs = retryAfterMs(res.headers.get('retry-after'));
+    throw this.block(
+      createPluginError(PluginError.RateLimited, {
+        status: 429,
+        url: res.url || undefined,
+        message: `${PluginError.RateLimited} Wait about ${Math.ceil(waitMs / 1000)}s before retrying.`,
+      }),
+      waitMs,
+    );
+  }
+
+  private assertJsonNotBlocked(
+    candidate: Record<string, unknown>,
+    res: Response,
+  ): void {
+    const inlineBody = (
+      candidate.data as { data?: { body?: unknown } } | undefined
+    )?.data?.body;
+    const isErrorLike =
+      !res.ok ||
+      candidate.success === false ||
+      Boolean(candidate.error) ||
+      (!candidate.content_url && inlineBody === undefined);
+    if (!isErrorLike) return;
+
+    const detail = [candidate.error, candidate.message, candidate.code]
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .join(' — ');
+    if (
+      candidate.require_turnstile === true ||
+      candidate.turnstile === true ||
+      candidate.captcha === true ||
+      CAPTCHA_ERROR_RE.test(detail)
+    ) {
+      throw this.block(
+        createPluginError(PluginError.Captcha, {
+          status: res.status,
+          url: res.url || undefined,
+          message: `${PluginError.Captcha}${detail ? ` (${detail})` : ''}. Please open the plugin in WebView to solve the challenge, then try again.`,
+        }),
+        CHALLENGE_COOLDOWN_MS,
+      );
+    }
+    if (RATE_LIMIT_ERROR_RE.test(detail)) {
+      this.blockRateLimited(res);
+    }
+  }
+
   /**
    * Throw when the site refused the request instead of answering it.
    *
@@ -476,15 +537,7 @@ class WTRLAB implements Plugin.PluginBase {
       );
     }
     if (res.status === 429) {
-      const waitMs = retryAfterMs(res.headers.get('retry-after'));
-      throw this.block(
-        createPluginError(PluginError.RateLimited, {
-          status: 429,
-          url: res.url || undefined,
-          message: `${PluginError.RateLimited} Wait about ${Math.ceil(waitMs / 1000)}s before retrying.`,
-        }),
-        waitMs,
-      );
+      this.blockRateLimited(res);
     }
     const isJson = (res.headers.get('content-type') || '').includes('json');
     if ((res.status === 403 || res.status === 503) && !isJson) {
@@ -556,11 +609,19 @@ class WTRLAB implements Plugin.PluginBase {
     });
     this.assertNotChallenged(res);
     const text = await res.text();
+    let parsedBody: unknown = null;
     try {
-      return JSON.parse(text)?.data?.data ?? null;
+      parsedBody = JSON.parse(text);
     } catch (e) {
       return null;
     }
+    if (parsedBody && typeof parsedBody === 'object') {
+      const data = (parsedBody as { data?: { data?: ChapterContent } }).data
+        ?.data;
+      if (data && data.body !== undefined) return data;
+      this.assertJsonNotBlocked(parsedBody as Record<string, unknown>, res);
+    }
+    return null;
   }
 
   /** Only attempt the sign-in link once per app run: the links are single-use. */
@@ -741,7 +802,10 @@ class WTRLAB implements Plugin.PluginBase {
     }
     const parsedBuildId = JSON.parse(nextData)?.buildId;
     if (typeof parsedBuildId !== 'string' || !parsedBuildId) {
-      throw new Error('Could not find buildId on novel finder page');
+      throw createPluginError(PluginError.InvalidResponse, {
+        url: this.site + 'en/novel-finder',
+        message: 'Could not find buildId on novel finder page',
+      });
     }
     this.cacheBuildId(parsedBuildId);
     return parsedBuildId;
@@ -817,9 +881,19 @@ class WTRLAB implements Plugin.PluginBase {
       });
 
       const recentNovel: JsonNovel = await response.json();
+      if (
+        !recentNovel ||
+        typeof recentNovel !== 'object' ||
+        recentNovel.success === false ||
+        !('data' in recentNovel)
+      ) {
+        throw createPluginError(PluginError.InvalidResponse, {
+          url: response.url || undefined,
+        });
+      }
 
       // Parse novels from JSON
-      const recentData = Array.isArray(recentNovel?.data)
+      const recentData = Array.isArray(recentNovel.data)
         ? recentNovel.data
         : [];
       const novels: Plugin.NovelItem[] = recentData.map((datum: Datum) => ({
@@ -858,7 +932,17 @@ class WTRLAB implements Plugin.PluginBase {
       }
 
       const json = await response.json();
-      const series = Array.isArray(json?.pageProps?.series)
+      if (
+        !json ||
+        typeof json !== 'object' ||
+        !json.pageProps ||
+        typeof json.pageProps !== 'object'
+      ) {
+        throw createPluginError(PluginError.InvalidResponse, {
+          url: response.url || undefined,
+        });
+      }
+      const series = Array.isArray(json.pageProps.series)
         ? json.pageProps.series
         : [];
       const seenIds = new Set();
@@ -981,7 +1065,8 @@ class WTRLAB implements Plugin.PluginBase {
 
     if (nextData) {
       const pageProps = nextData.props?.pageProps;
-      const ids: number[] = pageProps?.serie?.serie_data?.genres || [];
+      const rawGenres = pageProps?.serie?.serie_data?.genres;
+      const ids: number[] = Array.isArray(rawGenres) ? rawGenres : [];
 
       const genreNames = new Map<number, string>();
       loadedCheerio('a[href*="novel-list?genre="]').each((i, el) => {
@@ -1193,9 +1278,10 @@ class WTRLAB implements Plugin.PluginBase {
     const scripts = $('script[src]').toArray();
     for (const el of scripts) {
       const src = $(el).attr('src');
-      if (!src || seen.has(src)) continue;
-      seen.add(src);
+      if (!src) continue;
       const scriptUrl = resolveSiteUrl(this.site, src);
+      if (!scriptUrl || seen.has(scriptUrl)) continue;
+      seen.add(scriptUrl);
       if (!isSameSiteUrl(this.site, scriptUrl)) continue;
       if (NEXT_CHUNK_RE.test(src) && !NEXT_RUNTIME_CHUNK_RE.test(src)) {
         chunkUrls.push(scriptUrl);
@@ -1239,9 +1325,11 @@ class WTRLAB implements Plugin.PluginBase {
       },
     );
     if (!response.ok) {
-      throw new Error(
-        `Google Translate request failed (HTTP ${response.status})`,
-      );
+      throw createPluginError(PluginError.NetworkError, {
+        status: response.status,
+        url: response.url || undefined,
+        message: `Google Translate request failed (HTTP ${response.status})`,
+      });
     }
     const translated = await response.json();
     const out = translated && translated[0] ? translated[0] : [];
@@ -1342,37 +1430,10 @@ class WTRLAB implements Plugin.PluginBase {
 
       parsedJson = candidate;
 
-      const detail = [candidate.error, candidate.message, candidate.code]
-        .filter(
-          (v): v is string => typeof v === 'string' && v.trim().length > 0,
-        )
-        .join(' — ');
-      if (
-        candidate.require_turnstile ||
-        candidate.turnstile ||
-        candidate.captcha ||
-        CAPTCHA_ERROR_RE.test(detail)
-      ) {
-        throw this.block(
-          createPluginError(PluginError.Captcha, {
-            status: apiResponse.status,
-            url: apiResponse.url || undefined,
-            message: `${PluginError.Captcha}${detail ? ` (${detail})` : ''}. Please open the plugin in WebView to solve the challenge, then try again.`,
-          }),
-          CHALLENGE_COOLDOWN_MS,
-        );
-      }
-      if (RATE_LIMIT_ERROR_RE.test(detail)) {
-        const waitMs = retryAfterMs(apiResponse.headers.get('retry-after'));
-        throw this.block(
-          createPluginError(PluginError.RateLimited, {
-            status: 429,
-            url: apiResponse.url || undefined,
-            message: `${PluginError.RateLimited} Wait about ${Math.ceil(waitMs / 1000)}s before retrying.`,
-          }),
-          waitMs,
-        );
-      }
+      this.assertJsonNotBlocked(
+        candidate as Record<string, unknown>,
+        apiResponse,
+      );
 
       if (!apiResponse.ok) {
         attemptLog.push(
@@ -1435,7 +1496,7 @@ class WTRLAB implements Plugin.PluginBase {
     let chapterTitle: string | undefined =
       parsedJson?.chapter?.title || content.title;
     if (chapterTitle) {
-      chapterTitle = applyGlossary(resolveTokens(chapterTitle, true), true);
+      chapterTitle = applyGlossary(resolveTokens(chapterTitle, true));
     }
 
     let htmlString = '';
@@ -1452,6 +1513,8 @@ class WTRLAB implements Plugin.PluginBase {
       let usedKey = await this.loadKey(url, loadedCheerio);
       chapterContent = await this.decrypt(encrypted, usedKey);
       const failed = (value: unknown): value is { error: string } =>
+        value !== null &&
+        typeof value === 'object' &&
         Object.prototype.hasOwnProperty.call(value, 'error');
       if (failed(chapterContent) && hadCachedKey) {
         // A site deploy rotated the key. Find the new one once and retry.
@@ -1463,14 +1526,18 @@ class WTRLAB implements Plugin.PluginBase {
         htmlString += `<p>${chapterContent.error.toString()}</p>`;
         return htmlString;
       }
-      // Persist only after decryption succeeds so a false-positive match is
-      // never cached across runs.
-      this.setCachedKey(usedKey);
-      chapterContent = await this.translate(
-        Array.isArray(chapterContent)
-          ? chapterContent
-          : chapterContent.split('\n'),
-      );
+      // Persist only after decryption succeeds and only when newly discovered
+      // or rotated, avoiding redundant storage writes on every chapter load.
+      if (!hadCachedKey || usedKey !== this.encKey) {
+        this.setCachedKey(usedKey);
+      }
+      const decryptedLines = Array.isArray(chapterContent)
+        ? chapterContent
+        : typeof chapterContent === 'string'
+          ? chapterContent.split('\n')
+          : [];
+      chapterContent =
+        decryptedLines.length > 0 ? await this.translate(decryptedLines) : [];
       usedType = `${usedType} + Google Translate (on-device)`;
     }
 
@@ -1498,12 +1565,11 @@ class WTRLAB implements Plugin.PluginBase {
         : [];
 
     let hasBody = false;
-    for (let text of paragraphs) {
-      if (typeof text !== 'string') continue;
-      text = applyGlossary(resolveTokens(text, true), true);
+    for (const rawText of paragraphs) {
+      if (typeof rawText !== 'string') continue;
 
-      if (IMAGE_TAG_RE.test(text)) {
-        const parts = text.split(IMAGE_SPLIT_RE);
+      if (IMAGE_TAG_RE.test(rawText)) {
+        const parts = rawText.split(IMAGE_SPLIT_RE);
         let paragraphHtml = '';
         for (const part of parts) {
           if (IMAGE_EXACT_RE.test(part.trim())) {
@@ -1518,14 +1584,16 @@ class WTRLAB implements Plugin.PluginBase {
               hasBody = true;
             }
           } else if (part) {
-            paragraphHtml += part;
-            if (part.replace(HTML_TAG_RE, '').trim()) hasBody = true;
+            const cleanPart = applyGlossary(resolveTokens(part, true));
+            paragraphHtml += cleanPart;
+            if (cleanPart.replace(HTML_TAG_RE, '').trim()) hasBody = true;
           }
         }
         if (paragraphHtml.trim()) {
           htmlString += `<p>${paragraphHtml}</p>`;
         }
       } else {
+        const text = applyGlossary(resolveTokens(rawText, true));
         htmlString += `<p>${text}</p>`;
         if (text.replace(HTML_TAG_RE, '').trim()) hasBody = true;
       }
