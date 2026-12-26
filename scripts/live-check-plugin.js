@@ -8,7 +8,7 @@
 
 import * as esbuild from 'esbuild';
 import { fileURLToPath } from 'url';
-import { createRequire } from 'module';
+import Module, { createRequire } from 'module';
 import path, { dirname } from 'path';
 import fs from 'fs/promises';
 import os from 'os';
@@ -107,6 +107,10 @@ export function parseCliArgs(argv) {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (arg === '--') {
+      // pnpm forwards `--` literally into script arguments (`pnpm run check:plugin -- <file>`).
+      continue;
+    }
     if (arg === '--setting' || arg.startsWith('--setting=')) {
       const raw =
         arg === '--setting' ? argv[++i] : arg.slice('--setting='.length);
@@ -168,9 +172,29 @@ function createStorageSeedPlugin(settings) {
   };
 }
 
-async function bundlePlugin(pluginPath, settings = {}) {
+async function bundlePlugin(
+  pluginPath,
+  { settings = {}, externalModules = [] } = {},
+) {
   const absPath = path.resolve(REPO_ROOT, pluginPath);
+  const externalSet = new Set(externalModules);
+  const plugins = [];
+  if (externalSet.size > 0) {
+    plugins.push({
+      name: 'external-overrides',
+      setup(build) {
+        build.onResolve({ filter: /.*/ }, args =>
+          externalSet.has(args.path)
+            ? { path: args.path, external: true }
+            : null,
+        );
+      },
+    });
+  }
   const seedPlugin = createStorageSeedPlugin(settings);
+  if (seedPlugin) {
+    plugins.push(seedPlugin);
+  }
   const result = await esbuild.build({
     entryPoints: [absPath],
     bundle: true,
@@ -183,7 +207,7 @@ async function bundlePlugin(pluginPath, settings = {}) {
       '@libs': path.join(REPO_ROOT, 'src/libs'),
       '@': path.join(REPO_ROOT, 'src'),
     },
-    ...(seedPlugin ? { plugins: [seedPlugin] } : {}),
+    ...(plugins.length > 0 ? { plugins } : {}),
   });
   const code = result.outputFiles[0].text;
   const unique = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -195,9 +219,25 @@ async function bundlePlugin(pluginPath, settings = {}) {
   return tmpFile;
 }
 
-export async function loadPluginInstance(pluginPath, settings = {}) {
-  const bundledPath = await bundlePlugin(pluginPath, settings);
+export async function loadPluginInstance(
+  pluginPath,
+  { settings = {}, overrides } = {},
+) {
+  const overrideKeys = overrides ? Object.keys(overrides) : [];
+  const bundledPath = await bundlePlugin(pluginPath, {
+    settings,
+    externalModules: overrideKeys,
+  });
+  const originalLoad = Module._load;
   try {
+    if (overrideKeys.length > 0) {
+      Module._load = function patchedLoad(request, parent, isMain) {
+        if (Object.prototype.hasOwnProperty.call(overrides, request)) {
+          return overrides[request];
+        }
+        return originalLoad.call(this, request, parent, isMain);
+      };
+    }
     // Plain CJS require(), not ESM import() — importing a CJS module from an
     // ESM context wraps the whole `module.exports` as `.default` (so a
     // `default` *named* export inside it ends up double-nested at
@@ -206,6 +246,7 @@ export async function loadPluginInstance(pluginPath, settings = {}) {
     const mod = require(bundledPath);
     return mod.default ?? mod;
   } finally {
+    Module._load = originalLoad;
     delete require.cache[require.resolve(bundledPath)];
     await fs.unlink(bundledPath).catch(() => undefined);
   }
@@ -447,7 +488,7 @@ async function checkPlugin(pluginPath, settings = {}) {
   }
   let plugin;
   try {
-    plugin = await loadPluginInstance(pluginPath, settings);
+    plugin = await loadPluginInstance(pluginPath, { settings });
   } catch (error) {
     const hint = await suggestMatchingPluginPaths(pluginPath);
     result.loadError = hint ? `${error.message}\n${hint}` : error.message;

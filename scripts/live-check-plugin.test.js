@@ -79,6 +79,26 @@ describe('live-check-plugin path suggestions', () => {
 });
 
 describe('live-check-plugin parseCliArgs', () => {
+  it('strips literal `--` separator forwarded by pnpm', () => {
+    assert.deepEqual(parseCliArgs(['--', 'plugins/english/fenrirrealm.ts']), {
+      pluginPaths: ['plugins/english/fenrirrealm.ts'],
+      settings: {},
+    });
+    assert.deepEqual(
+      parseCliArgs([
+        '--',
+        '--setting',
+        'hideLocked=true',
+        'plugins/english/foo.ts',
+      ]),
+      {
+        pluginPaths: ['plugins/english/foo.ts'],
+        settings: { hideLocked: true },
+      },
+    );
+    assert.deepEqual(parseCliArgs(['--']), { pluginPaths: [], settings: {} });
+  });
+
   it('parses repeatable --setting flags, coerces booleans, and preserves "=" in values', () => {
     const parsed = parseCliArgs([
       '--setting',
@@ -108,7 +128,7 @@ describe('live-check-plugin parseCliArgs', () => {
   });
 });
 
-describe('live-check-plugin --setting storage seeding', () => {
+describe('live-check-plugin --setting storage seeding and overrides', () => {
   it('seeds storage before plugin module evaluation and leaves it empty by default', async () => {
     const tmpDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'live-check-settings-'),
@@ -137,8 +157,10 @@ describe('live-check-plugin --setting storage seeding', () => {
       assert.equal(defaultPlugin.read('token'), undefined);
 
       const seededPlugin = await loadPluginInstance(pluginFile, {
-        hideLocked: true,
-        token: 'abc=123',
+        settings: {
+          hideLocked: true,
+          token: 'abc=123',
+        },
       });
       assert.equal(seededPlugin.initHideLocked, true);
       assert.equal(seededPlugin.read('hideLocked'), true);
@@ -170,17 +192,77 @@ describe('live-check-plugin --setting storage seeding', () => {
       );
 
       const seededPlugin = await loadPluginInstance(pluginFile, {
-        token: 'abc$&123',
-        after: "x$'y",
-        before: 'a$`b',
-        literal: 'p$$q',
-        'key$&': 'val$$1',
+        settings: {
+          token: 'abc$&123',
+          after: "x$'y",
+          before: 'a$`b',
+          literal: 'p$$q',
+          'key$&': 'val$$1',
+        },
       });
       assert.equal(seededPlugin.read('token'), 'abc$&123');
       assert.equal(seededPlugin.read('after'), "x$'y");
       assert.equal(seededPlugin.read('before'), 'a$`b');
       assert.equal(seededPlugin.read('literal'), 'p$$q');
       assert.equal(seededPlugin.read('key$&'), 'val$$1');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('loads a TypeScript plugin with mocked @libs overrides', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'live-check-load-'));
+    try {
+      const pluginFile = path.join(tmpDir, 'sample.ts');
+      await fs.writeFile(
+        pluginFile,
+        [
+          "import { fetchApi } from '@libs/fetch';",
+          'export default {',
+          "  id: 'sample',",
+          '  async ping() { return fetchApi("https://example.com"); },',
+          '};',
+        ].join('\n'),
+        'utf8',
+      );
+      const plugin = await loadPluginInstance(pluginFile, {
+        overrides: {
+          '@libs/fetch': { fetchApi: async url => `mock:${url}` },
+        },
+      });
+      assert.equal(plugin.id, 'sample');
+      assert.equal(await plugin.ping(), 'mock:https://example.com');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports combining storage settings and @libs overrides', async () => {
+    const tmpDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'live-check-combined-'),
+    );
+    try {
+      const pluginFile = path.join(tmpDir, 'combined.ts');
+      await fs.writeFile(
+        pluginFile,
+        [
+          "import { fetchApi } from '@libs/fetch';",
+          "import { storage } from '@libs/storage';",
+          'export default {',
+          "  flag: storage.get('hideLocked'),",
+          '  async ping() { return fetchApi("https://example.com"); },',
+          '};',
+        ].join('\n'),
+        'utf8',
+      );
+      const plugin = await loadPluginInstance(pluginFile, {
+        settings: { hideLocked: true },
+        overrides: {
+          '@libs/fetch': { fetchApi: async url => `mock:${url}` },
+        },
+      });
+      assert.equal(plugin.flag, true);
+      assert.equal(await plugin.ping(), 'mock:https://example.com');
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
