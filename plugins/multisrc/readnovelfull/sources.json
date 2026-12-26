@@ -9,16 +9,6 @@
     }
   },
   {
-    "id": "allnovel",
-    "sourceSite": "https://novelfull.com/",
-    "sourceName": "AllNovel",
-    "options": {
-      "latestPage": "latest-release-novel",
-      "searchPage": "search",
-      "chapterListing": "ajax-chapter-option"
-    }
-  },
-  {
     "id": "lightnovelplus",
     "sourceSite": "https://lightnovelplus.com/",
     "sourceName": "LightNovelPlus",
