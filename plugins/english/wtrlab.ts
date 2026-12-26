@@ -80,11 +80,42 @@ function retryAfterMs(header: string | null): number {
   return DEFAULT_RATE_LIMIT_WAIT_MS;
 }
 
+function extractEncryptionKey(code: string): string | null {
+  // Current WTR-LAB bundle hoists `new TextEncoder` to a module-level variable
+  // (`let D=new TextEncoder`) and calls `D.encode("<key>".slice(0,32))` right
+  // before `crypto.subtle.importKey("raw", e, { name: "AES-GCM" }, ...)`.
+  let searchFrom = 0;
+  while (searchFrom < code.length) {
+    const aesIndex = code.indexOf('AES-GCM', searchFrom);
+    if (aesIndex < 0) break;
+    const windowStart = Math.max(0, aesIndex - 300);
+    const snippet = code.slice(windowStart, aesIndex);
+    const re = /\.encode\(\s*["']([^"'\\]{32,})["']/g;
+    let lastKey: string | null = null;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(snippet)) !== null) {
+      lastKey = match[1].slice(0, 32);
+    }
+    if (lastKey) return lastKey;
+    searchFrom = aesIndex + 7;
+  }
+
+  // Legacy inline `new TextEncoder().encode("<key>")` shape.
+  if (code.includes('TextEncoder')) {
+    const legacyMatch = code.match(
+      /TextEncoder\(\)\.encode\(\s*["']([^"'\\]{32,})["']/,
+    );
+    if (legacyMatch) return legacyMatch[1].slice(0, 32);
+  }
+
+  return null;
+}
+
 class WTRLAB implements Plugin.PluginBase {
   id = 'WTRLAB';
   name = 'WTR-LAB';
   site = 'https://wtr-lab.com/';
-  version = '1.2.8';
+  version = '1.2.9';
   icon = 'src/en/wtrlab/icon.png';
   sourceLang = 'en/';
   baggage = '';
@@ -879,15 +910,11 @@ class WTRLAB implements Plugin.PluginBase {
   }
 
   async getKey($: CheerioAPI): Promise<string> {
-    // Fetch the novel's data in JSON format
-    const searchKey = 'TextEncoder().encode("';
-
     const URLs: string[] = [];
-    let code: string | undefined;
-    let index = -1;
 
-    // Find URL with API Key
-    const scripts = $('head').find('script').toArray();
+    // Find URL with encryption key; preserve document order while covering
+    // scripts placed outside <head> too.
+    const scripts = $('script[src]').toArray();
     for (const el of scripts) {
       const src = $(el).attr('src');
       if (!src) continue;
@@ -898,22 +925,20 @@ class WTRLAB implements Plugin.PluginBase {
     for (const src of URLs) {
       // A missing script moves on to the next one. A block stops the scan.
       this.assertNotCoolingDown();
-      const script = await fetchApi(`${this.site}${src}`);
+      const scriptUrl = /^https?:\/\//i.test(src)
+        ? src
+        : src.startsWith('//')
+          ? 'https:' + src
+          : this.site.replace(/\/$/, '') + '/' + src.replace(/^\//, '');
+      const script = await fetchApi(scriptUrl);
       this.assertNotChallenged(script);
       if (!script.ok) continue;
-      const raw = await script.text();
-      index = raw.indexOf(searchKey);
-      if (index >= 0) {
-        code = raw;
-        break;
+      const encKey = extractEncryptionKey(await script.text());
+      if (encKey) {
+        return encKey;
       }
     }
-    if (!code) {
-      throw new Error('Failed to find Encryption Key');
-    }
-    // Get right segment of code
-    const encKey = code.substring(index + 22, index + 54);
-    return encKey;
+    throw new Error('Failed to find Encryption Key');
   }
 
   async translate(data: string[]): Promise<string[]> {
@@ -1094,7 +1119,7 @@ class WTRLAB implements Plugin.PluginBase {
     if (chapterTitle) {
       chapterTitle = resolveTokens(chapterTitle, true);
       if (dictionary.length > 0) {
-        chapterTitle = chapterTitle.replaceAll(
+        chapterTitle = chapterTitle.replace(
           /(?:wtr-lab\s+)?※([0-9]+)[⛬〓]/g,
           (m: string, index: string) => dictionary[parseInt(index)] || m,
         );
@@ -1107,8 +1132,8 @@ class WTRLAB implements Plugin.PluginBase {
     }
 
     if (
-      chapterContent.toString().startsWith('arr:') ||
-      chapterContent.toString().startsWith('str:')
+      typeof chapterContent === 'string' &&
+      (chapterContent.startsWith('arr:') || chapterContent.startsWith('str:'))
     ) {
       const encrypted: string = chapterContent;
       const hadCachedKey = this.encKey !== null;
@@ -1130,7 +1155,11 @@ class WTRLAB implements Plugin.PluginBase {
         htmlString += `<p>${chapterContent.error.toString()}</p>`;
         return htmlString;
       }
-      chapterContent = await this.translate(chapterContent);
+      chapterContent = await this.translate(
+        Array.isArray(chapterContent)
+          ? chapterContent
+          : chapterContent.split('\n'),
+      );
       usedType = `${usedType} + Google Translate (on-device)`;
     }
 
@@ -1177,7 +1206,7 @@ class WTRLAB implements Plugin.PluginBase {
       if (typeof text !== 'string') continue;
       text = resolveTokens(text, true);
       if (dictionary.length > 0) {
-        text = text.replaceAll(
+        text = text.replace(
           /(?:wtr-lab\s+)?※([0-9]+)[⛬〓]/g,
           (m: string, index: string) => dictionary[parseInt(index)] || m,
         );

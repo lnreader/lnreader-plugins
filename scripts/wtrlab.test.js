@@ -433,5 +433,63 @@ describe('WTR-LAB chapter loading', () => {
       );
       assert.equal(count('_next/b.js'), 0);
     });
+
+    it('extracts the key from hoisted TextEncoder + AES-GCM bundles', async () => {
+      const inner = handler;
+      handler = (url, init) => {
+        if (url.endsWith('_next/a.js')) {
+          return mockResponse({
+            body: 'function q(e){return new TextEncoder().encode(e)}',
+          });
+        }
+        if (url.endsWith('_next/b.js')) {
+          return mockResponse({
+            body: `let D=new TextEncoder,G=new TextDecoder,K=null;async function q(){if(!K){let e=D.encode("${key}".slice(0,32));K=crypto.subtle.importKey("raw",e,{name:"AES-GCM"},!1,["decrypt"])}}`,
+          });
+        }
+        return inner(url, init);
+      };
+      assert.match(await plugin.parseChapter(CHAPTER_PATH), /Secret line/);
+    });
+
+    it('normalizes leading-slash script src URLs to avoid double slashes', async () => {
+      const inner = handler;
+      handler = (url, init) => {
+        if (url.endsWith(CHAPTER_PATH)) {
+          return mockResponse({
+            body: '<html><head><script src="/_next/static/chunks/b.js?dpl=1"></script></head></html>',
+          });
+        }
+        if (url.endsWith('/_next/static/chunks/b.js?dpl=1')) {
+          return mockResponse({
+            body: `let D=new TextEncoder;let e=D.encode("${key}".slice(0,32));crypto.subtle.importKey("raw",e,{name:"AES-GCM"},!1,["decrypt"]);`,
+          });
+        }
+        return inner(url, init);
+      };
+      assert.match(await plugin.parseChapter(CHAPTER_PATH), /Secret line/);
+      assert.ok(
+        calls.includes('https://wtr-lab.com/_next/static/chunks/b.js?dpl=1'),
+        'expected normalized script URL',
+      );
+      assert.equal(
+        calls.some(u => u.includes('//_next/')),
+        false,
+        'must not contain double slash before _next/',
+      );
+    });
+
+    it('uses the last .encode(...) call immediately before AES-GCM', async () => {
+      const inner = handler;
+      handler = (url, init) => {
+        if (url.endsWith('_next/b.js')) {
+          return mockResponse({
+            body: `let D=new TextEncoder;D.encode("01234567890123456789012345678901");let e=D.encode("${key}".slice(0,32));crypto.subtle.importKey("raw",e,{name:"AES-GCM"},!1,["decrypt"]);`,
+          });
+        }
+        return inner(url, init);
+      };
+      assert.match(await plugin.parseChapter(CHAPTER_PATH), /Secret line/);
+    });
   });
 });
