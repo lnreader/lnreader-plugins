@@ -102,6 +102,9 @@
     "**/*.{js,ts,jsx,tsx}": [
       "prettier --write",
       "eslint --max-warnings 0 --no-warn-ignored"
+    ],
+    "plugins/*/*.ts": [
+      "node scripts/typecheck-plugins.js --"
     ]
   }
 }
