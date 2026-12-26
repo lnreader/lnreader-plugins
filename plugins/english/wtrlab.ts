@@ -34,6 +34,17 @@ function resolveSiteUrl(site: string, target: string): string {
   return site.replace(/\/$/, '') + '/' + target.replace(/^\//, '');
 }
 
+function isSameSiteUrl(site: string, targetUrl: string): boolean {
+  const hostOf = (value: string) =>
+    (value.match(/^https?:\/\/([^/?#]+)/i)?.[1] || '').toLowerCase();
+  const siteHost = hostOf(site);
+  const targetHost = hostOf(targetUrl);
+  return (
+    !!siteHost &&
+    (targetHost === siteHost || targetHost.endsWith('.' + siteHost))
+  );
+}
+
 function decodeReveal(b64: string): string {
   try {
     const clean = b64.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
@@ -106,11 +117,11 @@ function extractEncryptionKey(code: string): string | null {
     if (aesIndex < 0) break;
     const windowStart = Math.max(0, aesIndex - 300);
     const snippet = code.slice(windowStart, aesIndex);
-    const re = /\.encode\(\s*["']([^"'\\]{32,})["']/g;
+    const re = /\.encode\(\s*(["'])([^"'\\]{32,})\1/g;
     let lastKey: string | null = null;
     let match: RegExpExecArray | null;
     while ((match = re.exec(snippet)) !== null) {
-      lastKey = match[1].slice(0, 32);
+      lastKey = match[2].slice(0, 32);
     }
     if (lastKey) return lastKey;
     searchFrom = aesIndex + 7;
@@ -119,9 +130,9 @@ function extractEncryptionKey(code: string): string | null {
   // Legacy inline `new TextEncoder().encode("<key>")` shape.
   if (code.includes('TextEncoder')) {
     const legacyMatch = code.match(
-      /TextEncoder\(\)\.encode\(\s*["']([^"'\\]{32,})["']/,
+      /TextEncoder\(\)\.encode\(\s*(["'])([^"'\\]{32,})\1/,
     );
-    if (legacyMatch) return legacyMatch[1].slice(0, 32);
+    if (legacyMatch) return legacyMatch[2].slice(0, 32);
   }
 
   return null;
@@ -316,19 +327,11 @@ class WTRLAB implements Plugin.PluginBase {
     const contentUrl = parsed?.content_url;
     if (!contentUrl) return null;
 
-    const url = /^https?:\/\//i.test(contentUrl)
-      ? contentUrl
-      : this.site.replace(/\/$/, '') + contentUrl;
+    const url = resolveSiteUrl(this.site, contentUrl);
 
     // Only ever send the session cookie to the source's own hosts. The server
     // controls content_url, and an absolute one could point anywhere.
-    const hostOf = (value: string) =>
-      (value.match(/^https?:\/\/([^/?#]+)/i)?.[1] || '').toLowerCase();
-    const siteHost = hostOf(this.site);
-    const targetHost = hostOf(url);
-    const sameSite =
-      !!siteHost &&
-      (targetHost === siteHost || targetHost.endsWith('.' + siteHost));
+    const sameSite = isSameSiteUrl(this.site, url);
 
     this.assertNotCoolingDown();
     const res = await fetchApi(url, {
@@ -506,6 +509,12 @@ class WTRLAB implements Plugin.PluginBase {
 
   buildId: string | null = null;
 
+  cacheBuildId(value: unknown): void {
+    if (typeof value === 'string' && value) {
+      this.buildId = value;
+    }
+  }
+
   async getBuildId(forceRefresh = false): Promise<string> {
     if (!forceRefresh && this.buildId) return this.buildId;
     const finderPage = await this.fetchSite(this.site + 'en/novel-finder').then(
@@ -520,7 +529,7 @@ class WTRLAB implements Plugin.PluginBase {
     if (typeof parsedBuildId !== 'string' || !parsedBuildId) {
       throw new Error('Could not find buildId on novel finder page');
     }
-    this.buildId = parsedBuildId;
+    this.cacheBuildId(parsedBuildId);
     return parsedBuildId;
   }
 
@@ -617,11 +626,16 @@ class WTRLAB implements Plugin.PluginBase {
         return this.fetchSite(link);
       };
 
+      const hadCachedBuildId = this.buildId !== null;
       let response: Response;
       try {
         response = await fetchFinder(false);
       } catch (error) {
-        if ((error as { status?: number })?.status === 404 && this.buildId) {
+        if (
+          (error as { status?: number })?.status === 404 &&
+          hadCachedBuildId
+        ) {
+          this.buildId = null;
           response = await fetchFinder(true);
         } else {
           throw error;
@@ -689,21 +703,11 @@ class WTRLAB implements Plugin.PluginBase {
       summary: resolveTokens(loadedCheerio('.lead').text().trim()),
     };
 
-    let nextData: {
-      buildId?: string;
-      props?: {
-        pageProps?: {
-          serie?: { serie_data?: SerieData };
-          tags?: { title?: string }[];
-        };
-      };
-    } | null = null;
+    let nextData: NovelJson | null = null;
     if (nextDataText) {
       try {
         nextData = JSON.parse(nextDataText);
-        if (typeof nextData?.buildId === 'string' && nextData.buildId) {
-          this.buildId = nextData.buildId;
-        }
+        this.cacheBuildId(nextData?.buildId);
         const serieData = nextData?.props?.pageProps?.serie?.serie_data;
 
         if (serieData) {
@@ -953,9 +957,7 @@ class WTRLAB implements Plugin.PluginBase {
       this.encKeyPending = (async () => {
         const $ =
           page ?? parseHTML(await this.fetchSite(url).then(res => res.text()));
-        const key = await this.getKey($);
-        this.setCachedKey(key);
-        return key;
+        return await this.getKey($);
       })().finally(() => {
         this.encKeyPending = null;
       });
@@ -975,19 +977,21 @@ class WTRLAB implements Plugin.PluginBase {
       const src = $(el).attr('src');
       if (!src || seen.has(src)) continue;
       seen.add(src);
+      const scriptUrl = resolveSiteUrl(this.site, src);
+      if (!isSameSiteUrl(this.site, scriptUrl)) continue;
       if (NEXT_CHUNK_RE.test(src) && !NEXT_RUNTIME_CHUNK_RE.test(src)) {
-        chunkUrls.push(src);
+        chunkUrls.push(scriptUrl);
       } else {
-        fallbackUrls.push(src);
+        fallbackUrls.push(scriptUrl);
       }
     }
 
-    const URLs = [...chunkUrls.reverse(), ...fallbackUrls];
+    const scriptUrls = [...chunkUrls.reverse(), ...fallbackUrls];
 
-    for (const src of URLs) {
+    for (const scriptUrl of scriptUrls) {
       // A missing script moves on to the next one. A block stops the scan.
       this.assertNotCoolingDown();
-      const script = await fetchApi(resolveSiteUrl(this.site, src));
+      const script = await fetchApi(scriptUrl);
       this.assertNotChallenged(script);
       if (!script.ok) continue;
       const encKey = extractEncryptionKey(await script.text());
@@ -1017,7 +1021,9 @@ class WTRLAB implements Plugin.PluginBase {
       },
     );
     if (!response.ok) {
-      throw httpError(response.status, undefined, response.url || undefined);
+      throw new Error(
+        `Google Translate request failed (HTTP ${response.status})`,
+      );
     }
     const translated = await response.json();
     const out = translated && translated[0] ? translated[0] : [];
@@ -1047,11 +1053,8 @@ class WTRLAB implements Plugin.PluginBase {
 
       loadedCheerio = parseHTML(body);
       const chapterJson = loadedCheerio('#__NEXT_DATA__').html() + '';
-      const jsonData: NovelJson & { buildId?: string } =
-        JSON.parse(chapterJson);
-      if (typeof jsonData.buildId === 'string' && jsonData.buildId) {
-        this.buildId = jsonData.buildId;
-      }
+      const jsonData: NovelJson = JSON.parse(chapterJson);
+      this.cacheBuildId(jsonData.buildId);
 
       // const chapterID = jsonData.props.pageProps.serie.chapter.id;
       rawId = jsonData.props.pageProps.serie.chapter.raw_id;
@@ -1177,17 +1180,18 @@ class WTRLAB implements Plugin.PluginBase {
     const chapterGlossary: ChapterContent['glossary_data'] | undefined =
       content.glossary_data;
     const dictionary = chapterGlossary?.terms?.map(t => t[0]) || [];
+    const applyGlossary = (str: string): string =>
+      dictionary.length > 0
+        ? str.replace(
+            GLOSSARY_TOKEN_RE,
+            (m: string, index: string) => dictionary[parseInt(index)] || m,
+          )
+        : str;
 
     let chapterTitle: string | undefined =
       parsedJson?.chapter?.title || content.title;
     if (chapterTitle) {
-      chapterTitle = resolveTokens(chapterTitle, true);
-      if (dictionary.length > 0) {
-        chapterTitle = chapterTitle.replace(
-          GLOSSARY_TOKEN_RE,
-          (m: string, index: string) => dictionary[parseInt(index)] || m,
-        );
-      }
+      chapterTitle = applyGlossary(resolveTokens(chapterTitle, true));
     }
 
     let htmlString = '';
@@ -1201,24 +1205,23 @@ class WTRLAB implements Plugin.PluginBase {
     ) {
       const encrypted: string = chapterContent;
       const hadCachedKey = this.getCachedKey() !== null;
-      chapterContent = await this.decrypt(
-        encrypted,
-        await this.loadKey(url, loadedCheerio),
-      );
+      let usedKey = await this.loadKey(url, loadedCheerio);
+      chapterContent = await this.decrypt(encrypted, usedKey);
       const failed = (value: unknown): value is { error: string } =>
         Object.prototype.hasOwnProperty.call(value, 'error');
       if (failed(chapterContent) && hadCachedKey) {
         // A site deploy rotated the key. Find the new one once and retry.
         this.clearCachedKey();
-        chapterContent = await this.decrypt(
-          encrypted,
-          await this.loadKey(url, null),
-        );
+        usedKey = await this.loadKey(url, null);
+        chapterContent = await this.decrypt(encrypted, usedKey);
       }
       if (failed(chapterContent)) {
         htmlString += `<p>${chapterContent.error.toString()}</p>`;
         return htmlString;
       }
+      // Persist only after decryption succeeds so a false-positive match is
+      // never cached across runs.
+      this.setCachedKey(usedKey);
       chapterContent = await this.translate(
         Array.isArray(chapterContent)
           ? chapterContent
@@ -1253,13 +1256,7 @@ class WTRLAB implements Plugin.PluginBase {
     let hasBody = false;
     for (let text of paragraphs) {
       if (typeof text !== 'string') continue;
-      text = resolveTokens(text, true);
-      if (dictionary.length > 0) {
-        text = text.replace(
-          GLOSSARY_TOKEN_RE,
-          (m: string, index: string) => dictionary[parseInt(index)] || m,
-        );
-      }
+      text = applyGlossary(resolveTokens(text, true));
 
       if (IMAGE_TAG_RE.test(text)) {
         const parts = text.split(IMAGE_SPLIT_RE);
@@ -2409,6 +2406,7 @@ class WTRLAB implements Plugin.PluginBase {
 }
 
 type NovelJson = {
+  buildId?: string;
   props: Props;
   page: string;
   query?: { raw_id: number };
@@ -2421,6 +2419,7 @@ type Props = {
 
 type PageProps = {
   serie: Serie;
+  tags?: { title?: string }[];
   server_time: Date;
 };
 

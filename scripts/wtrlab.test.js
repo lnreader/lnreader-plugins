@@ -598,5 +598,168 @@ describe('WTR-LAB chapter loading', () => {
       );
       assert.equal(count('/_next/data/build-2/en/novel-finder.json'), 1);
     });
+
+    it('does not double-fetch novel-finder on a cold-start 404', async () => {
+      handler = url => {
+        if (url.endsWith('/en/novel-finder')) {
+          return mockResponse({
+            body: `<html><script id="__NEXT_DATA__" type="application/json">${JSON.stringify({ buildId: 'build-1' })}</script></html>`,
+          });
+        }
+        return mockResponse({ status: 404, body: 'Not found' });
+      };
+
+      await assert.rejects(
+        () =>
+          plugin.popularNovels(1, {
+            showLatestNovels: false,
+            filters: plugin.filters,
+          }),
+        err => err.status === 404,
+      );
+      assert.equal(
+        calls.filter(u => u.endsWith('/en/novel-finder')).length,
+        1,
+        'cold-start 404 must not immediately re-fetch novel-finder',
+      );
+    });
+
+    it('clears stale cached buildId when a 404 refresh fails', async () => {
+      plugin.buildId = 'stale-build';
+      handler = url => {
+        if (url.includes('/_next/data/stale-build/')) {
+          return mockResponse({ status: 404, body: 'Not found' });
+        }
+        return mockResponse({ status: 500, body: 'Server error' });
+      };
+
+      await assert.rejects(() =>
+        plugin.popularNovels(1, {
+          showLatestNovels: false,
+          filters: plugin.filters,
+        }),
+      );
+      assert.equal(plugin.buildId, null);
+    });
+  });
+
+  describe('review regressions', () => {
+    it('reports Google Translate HTTP errors without triggering Cloudflare cooldown', async () => {
+      handler = url =>
+        url.includes('translate-pa.googleapis.com')
+          ? mockResponse({ status: 403, body: 'Forbidden' })
+          : json(inline(['Line.']));
+
+      await assert.rejects(
+        () => plugin.translate(['Line.']),
+        err => {
+          assert.match(err.message, /Google Translate.*HTTP 403/i);
+          assert.notEqual(err.code, PLUGIN_CLOUDFLARE);
+          return true;
+        },
+      );
+      assert.equal(plugin.blockedError, null);
+    });
+
+    it('skips third-party script URLs during getKey scan', async () => {
+      const KEY = 'c'.repeat(32);
+      handler = url => {
+        if (url.includes('/api/reader/get')) {
+          return json(inline(encrypt(['Secret line.'], KEY)));
+        }
+        if (url.includes('translate-pa.googleapis.com')) {
+          return json([['<a i=0>Secret line.</a>']]);
+        }
+        if (url.endsWith(CHAPTER_PATH)) {
+          return mockResponse({
+            body: [
+              '<html><head>',
+              '<script src="https://cdn.thirdparty.example/analytics.js"></script>',
+              '<script src="//static.other.example/widget.js"></script>',
+              '<script src="/_next/static/chunks/app.js"></script>',
+              '</head></html>',
+            ].join(''),
+          });
+        }
+        if (
+          url.includes('thirdparty.example') ||
+          url.includes('other.example')
+        ) {
+          return mockResponse({
+            status: 429,
+            headers: { 'retry-after': '60' },
+          });
+        }
+        if (url.endsWith('/_next/static/chunks/app.js')) {
+          return mockResponse({
+            body: `let D=new TextEncoder;let e=D.encode("${KEY}".slice(0,32));crypto.subtle.importKey("raw",e,{name:"AES-GCM"},!1,["decrypt"]);`,
+          });
+        }
+        return json({ user: null });
+      };
+
+      assert.match(await plugin.parseChapter(CHAPTER_PATH), /Secret line/);
+      assert.equal(count('thirdparty.example'), 0);
+      assert.equal(count('other.example'), 0);
+    });
+
+    it('decrypts and translates str: encrypted chapter payloads', async () => {
+      const KEY = 'd'.repeat(32);
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv('aes-256-gcm', Buffer.from(KEY), iv);
+      const ct = Buffer.concat([
+        cipher.update('Line one.\nLine two.', 'utf8'),
+        cipher.final(),
+      ]);
+      const payload = `str:${iv.toString('base64')}:${cipher.getAuthTag().toString('base64')}:${ct.toString('base64')}`;
+
+      handler = url => {
+        if (url.includes('/api/reader/get')) return json(inline(payload));
+        if (url.includes('translate-pa.googleapis.com')) {
+          return json([['<a i=0>Line one.</a>', '<a i=1>Line two.</a>']]);
+        }
+        if (url.endsWith(CHAPTER_PATH)) {
+          return mockResponse({
+            body: '<html><head><script src="/_next/static/chunks/app.js"></script></head></html>',
+          });
+        }
+        if (url.endsWith('/_next/static/chunks/app.js')) {
+          return mockResponse({
+            body: `let D=new TextEncoder;let e=D.encode("${KEY}".slice(0,32));crypto.subtle.importKey("raw",e,{name:"AES-GCM"},!1,["decrypt"]);`,
+          });
+        }
+        return json({ user: null });
+      };
+
+      const html = await plugin.parseChapter(CHAPTER_PATH);
+      assert.match(html, /Line one/);
+      assert.match(html, /Line two/);
+    });
+
+    it('does not persist an unverified key that fails decrypt on cold start', async () => {
+      const REAL_KEY = 'r'.repeat(32);
+      const BAD_KEY = 'x'.repeat(32);
+      handler = url => {
+        if (url.includes('/api/reader/get')) {
+          return json(inline(encrypt(['Secret line.'], REAL_KEY)));
+        }
+        if (url.endsWith(CHAPTER_PATH)) {
+          return mockResponse({
+            body: '<html><head><script src="/_next/static/chunks/app.js"></script></head></html>',
+          });
+        }
+        if (url.endsWith('/_next/static/chunks/app.js')) {
+          return mockResponse({
+            body: `let D=new TextEncoder;let e=D.encode("${BAD_KEY}".slice(0,32));crypto.subtle.importKey("raw",e,{name:"AES-GCM"},!1,["decrypt"]);`,
+          });
+        }
+        return json({ user: null });
+      };
+
+      const html = await plugin.parseChapter(CHAPTER_PATH);
+      assert.match(html, /decryption error/i);
+      assert.equal(storage.get('wtrlab_enc_key'), undefined);
+      assert.equal(plugin.encKey, null);
+    });
   });
 });
