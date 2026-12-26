@@ -841,7 +841,7 @@
 		"name": "FuckNovelpia",
 		"site": "https://fucknovelpia.com/",
 		"lang": "English",
-		"version": "1.1.6",
+		"version": "1.1.7",
 		"url": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/.js/src/plugins/english/fucknovelpia.js",
 		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/src/en/fucknovelpia/icon.png"
 	},
@@ -1007,6 +1007,15 @@
 		"version": "1.0.1",
 		"url": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/.js/src/plugins/english/kakushitranslations.js",
 		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/src/en/kakushitranslations/icon.png"
+	},
+	{
+		"id": "katreadingcafe",
+		"name": "Kat Reading Cafe",
+		"site": "https://katreadingcafe.com/",
+		"lang": "English",
+		"version": "1.2.13",
+		"url": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/.js/src/plugins/english/KatReadingCafe[lightnovelwp].js",
+		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/multisrc/lightnovelwp/katreadingcafe/icon.png"
 	},
 	{
 		"id": "kaystranslations",
@@ -1187,6 +1196,15 @@
 		"version": "1.0.2",
 		"url": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/.js/src/plugins/english/lnori.js",
 		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/src/en/lnori/icon.png"
+	},
+	{
+		"id": "lotmreader",
+		"name": "Lord of the Mysteries",
+		"site": "https://beyonder.pages.dev",
+		"lang": "English",
+		"version": "1.0.0",
+		"url": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/.js/src/plugins/english/lotmreader.js",
+		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/src/en/lotmreader/icon.png"
 	},
 	{
 		"id": "lovelyblossoms",
@@ -1468,15 +1486,6 @@
 		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/src/en/novelarchive/icon.png"
 	},
 	{
-		"id": "novelarrow",
-		"name": "Novel Arrow",
-		"site": "https://novelarrow.com/",
-		"lang": "English",
-		"version": "1.0.1",
-		"url": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/.js/src/plugins/english/novelarrow.js",
-		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/src/en/novelarrow/icon.png"
-	},
-	{
 		"id": "novelbin",
 		"name": "Novel Bin",
 		"site": "https://novelbin.xyz/",
@@ -1688,7 +1697,7 @@
 		"name": "Novel Updates",
 		"site": "https://www.novelupdates.com/",
 		"lang": "English",
-		"version": "0.9.12",
+		"version": "0.9.13",
 		"url": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/.js/src/plugins/english/novelupdates.js",
 		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/src/en/novelupdates/icon.png",
 		"customCSS": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/src/en/novelupdates/customCSS.css"
@@ -1923,7 +1932,7 @@
 		"name": "Royal Road",
 		"site": "https://www.royalroad.com/",
 		"lang": "English",
-		"version": "2.3.5",
+		"version": "2.3.6",
 		"url": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/.js/src/plugins/english/royalroad.js",
 		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/src/en/royalroad/icon.png"
 	},
@@ -2097,6 +2106,15 @@
 		"version": "1.0.1",
 		"url": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/.js/src/plugins/english/tensurafan.js",
 		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/src/en/tensurafan/icon.png"
+	},
+	{
+		"id": "thenovel",
+		"name": "TheNovel",
+		"site": "https://thenovel.net/",
+		"lang": "English",
+		"version": "1.0.0",
+		"url": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/.js/src/plugins/english/thenovel.js",
+		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/src/en/thenovel/icon.png"
 	},
 	{
 		"id": "thesuniscold",
@@ -2301,7 +2319,7 @@
 		"name": "WTR-LAB",
 		"site": "https://wtr-lab.com/",
 		"lang": "English",
-		"version": "1.2.7",
+		"version": "1.2.8",
 		"url": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/.js/src/plugins/english/wtrlab.js",
 		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/src/en/wtrlab/icon.png"
 	},
@@ -2396,6 +2414,15 @@
 		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/src/en/ynvermoon/icon.png"
 	},
 	{
+		"id": "yorunook",
+		"name": "YoruNook",
+		"site": "https://yorunook.com",
+		"lang": "English",
+		"version": "1.0.0",
+		"url": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/.js/src/plugins/english/yorunook.js",
+		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/src/en/yorunook/icon.png"
+	},
+	{
 		"id": "zetroTL",
 		"name": "Zetro Translation",
 		"site": "https://zetrotranslation.com/",
@@ -2457,15 +2484,6 @@
 		"version": "1.0.5",
 		"url": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/.js/src/plugins/french/lightnovelvf.js",
 		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/src/fr/lightnovelvf/icon.png"
-	},
-	{
-		"id": "massnovel",
-		"name": "MassNovel",
-		"site": "https://massnovel.fr/",
-		"lang": "Français",
-		"version": "2.5.0",
-		"url": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/.js/src/plugins/french/MassNovel[madara].js",
-		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/multisrc/madara/massnovel/icon.png"
 	},
 	{
 		"id": "mtlnovel-fr",
@@ -2850,7 +2868,7 @@
 		"name": "HexNovels",
 		"site": "https://hexnovels.me",
 		"lang": "Русский",
-		"version": "1.0.3",
+		"version": "1.1.0",
 		"url": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/.js/src/plugins/russian/hexnovels.js",
 		"iconUrl": "https://raw.githubusercontent.com/lnreader/lnreader-plugins/plugins/v3.0.0/public/static/src/ru/hexnovels/icon.png"
 	},
