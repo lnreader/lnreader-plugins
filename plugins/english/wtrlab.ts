@@ -84,7 +84,7 @@ class WTRLAB implements Plugin.PluginBase {
   id = 'WTRLAB';
   name = 'WTR-LAB';
   site = 'https://wtr-lab.com/';
-  version = '1.2.7';
+  version = '1.2.8';
   icon = 'src/en/wtrlab/icon.png';
   sourceLang = 'en/';
   baggage = '';
@@ -126,8 +126,9 @@ class WTRLAB implements Plugin.PluginBase {
       type: 'Switch',
     },
     showModeNotice: {
-      value: true,
-      label: 'Show which translation was used at the top of each chapter',
+      value: false,
+      label:
+        'Troubleshooting: show translation details in each chapter (translation used, sign-in status, skipped translations)',
       type: 'Switch',
     },
   };
@@ -1066,16 +1067,14 @@ class WTRLAB implements Plugin.PluginBase {
       break;
     }
 
-    const showNotice = storage.get<boolean>('showModeNotice') !== false;
-    const cookieState = showNotice
-      ? await this.checkSession()
-      : cookie
-        ? `session cookie sent (${cookie.length} chars)`
-        : 'no session cookie set';
+    // Off unless the reader turned it on: the app stores nothing for a switch
+    // that was never touched.
+    const showNotice = storage.get<boolean>('showModeNotice') === true;
 
     if (!usedType || !content || content.body === undefined) {
+      // A failure is reported in full whether or not the notice is on.
       const errorMsg =
-        `None of the requested translations could be loaded [${cookieState}]. ` +
+        `None of the requested translations could be loaded [${await this.checkSession()}]. ` +
         (attemptLog.length
           ? attemptLog.join(' | ')
           : usedType
@@ -1135,11 +1134,11 @@ class WTRLAB implements Plugin.PluginBase {
       usedType = `${usedType} + Google Translate (on-device)`;
     }
 
-    if (storage.get<boolean>('showModeNotice') !== false && usedType) {
-      htmlString += `<p><small>Translation: ${usedType} — ${cookieState}</small></p>`;
+    if (showNotice && usedType) {
+      htmlString += `<p><small>Translation: ${usedType} — ${await this.checkSession()}</small></p>`;
     }
 
-    if (attemptLog.length) {
+    if (showNotice && attemptLog.length) {
       htmlString += `<p style="color:darkred;"><small>Skipped: ${attemptLog.join(
         ' | ',
       )}</small></p>`;
