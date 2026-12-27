@@ -31,17 +31,17 @@ export class RanobesPlugin implements Plugin.PluginBase {
     this.name = metadata.sourceName;
     this.icon = 'multisrc/ranobes/ranobes/icon.png';
     this.site = metadata.sourceSite;
-    this.version = '2.0.4';
+    this.version = '2.0.5';
     this.options = metadata.options as RanobesOptions;
   }
 
-  async safeFecth(
-    url: string,
-    init?: FetchInit,
-    emptyOn404?: boolean,
-  ): Promise<string> {
+  async safeFecth(url: string, init?: FetchInit): Promise<string> {
+    return (await this.fetchPage(url, init)).html;
+  }
+
+  private async fetchPage(url: string, init?: FetchInit, emptyOn404?: boolean) {
     const r = await fetchApi(url, init);
-    if (r.status === 404 && emptyOn404) return '';
+    if (r.status === 404 && emptyOn404) return { html: '', url };
     if (!r.ok)
       throw new Error(
         'Could not reach site (' + r.status + ') try to open in webview.',
@@ -60,60 +60,67 @@ export class RanobesPlugin implements Plugin.PluginBase {
     )
       throw new Error('Captcha error, please open in webview');
 
-    return data;
+    return { html: data, url: r.url || url };
   }
 
-  parseNovels(html: string) {
+  parseNovels(html: string, pageUrl = this.site) {
+    const $ = parseHTML(html);
     const novels: Plugin.NovelItem[] = [];
-    let tempNovel = {} as Plugin.NovelItem;
-    tempNovel.name = '';
-    const baseUrl = this.site;
-    let isParsingNovel = false;
-    let isTitleTag = false;
-    let isNovelName = false;
-    const parser = new Parser({
-      onopentag(name, attribs) {
-        if (attribs['class']?.includes('short-cont')) {
-          isParsingNovel = true;
-        }
-        if (isParsingNovel) {
-          if (name === 'h2' && attribs['class']?.includes('title')) {
-            isTitleTag = true;
-          }
-          if (isTitleTag && name === 'a') {
-            tempNovel.path = attribs['href'].slice(baseUrl.length);
-            isNovelName = true;
-          }
-          if (name === 'figure') {
-            tempNovel.cover = attribs['style'].replace(
-              /.*url\((.*?)\)./g,
-              '$1',
-            );
-          }
-          if (tempNovel.path && tempNovel.cover) {
-            novels.push(tempNovel);
-            tempNovel = {} as Plugin.NovelItem;
-            tempNovel.name = '';
-          }
-        }
-      },
-      ontext(data) {
-        if (isNovelName) {
-          tempNovel.name += data;
-        }
-      },
-      onclosetag(name) {
-        if (name === 'h2') {
-          isNovelName = false;
-          isTitleTag = false;
-        }
-        if (name === 'figure') {
-          isParsingNovel = false;
-        }
-      },
+    const sourceHost = new URL(this.site).host;
+    const resolveLink = (value?: string) => {
+      const link = value?.trim();
+      if (!link || /^[?#]/.test(link)) return;
+      try {
+        const url = new URL(link, pageUrl);
+        if (url.username || url.password) return;
+        if (url.protocol === 'https:' || url.protocol === 'http:') return url;
+      } catch {
+        return;
+      }
+    };
+
+    $('.short-cont').each((_, card) => {
+      const findInCard = (selector: string) =>
+        $(card)
+          .find(selector)
+          .filter(
+            (_, element) => $(element).closest('.short-cont')[0] === card,
+          );
+      const title = findInCard('h2.title a[href]').first();
+      const name = title.text().trim();
+      const href = title.attr('href');
+      const link = resolveLink(href);
+      if (!name || link?.host !== sourceHost || link.pathname === '/') return;
+
+      // The library keys older entries by the exact path from the title link.
+      const path = href?.startsWith(this.site + '/')
+        ? href.slice(this.site.length)
+        : link.href.slice(link.origin.length);
+      const novel: Plugin.NovelItem = {
+        name,
+        path,
+      };
+      findInCard('figure img').each((_, image) => {
+        const cover =
+          resolveLink($(image).attr('data-src')) ||
+          resolveLink($(image).attr('src'));
+        if (!cover) return;
+        novel.cover = cover.href;
+        return false;
+      });
+      if (!novel.cover) {
+        findInCard('figure[style]').each((_, figure) => {
+          const image = $(figure)
+            .attr('style')
+            ?.match(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/i);
+          const cover = resolveLink(image?.[1] ?? image?.[2] ?? image?.[3]);
+          if (!cover) return;
+          novel.cover = cover.href;
+          return false;
+        });
+      }
+      novels.push(novel);
     });
-    parser.write(html);
-    parser.end();
     return novels;
   }
 
@@ -185,8 +192,8 @@ export class RanobesPlugin implements Plugin.PluginBase {
 
   async popularNovels(page: number): Promise<Plugin.NovelItem[]> {
     const link = `${this.site}/${this.options.path}/page/${page}/`;
-    const body = await this.safeFecth(link);
-    return this.parseNovels(body);
+    const { html, url } = await this.fetchPage(link);
+    return this.parseNovels(html, url);
   }
 
   async parseNovel(
@@ -626,9 +633,9 @@ export class RanobesPlugin implements Plugin.PluginBase {
     searchTerm: string,
     page: number,
   ): Promise<Plugin.NovelItem[]> {
-    let html;
+    let result;
     if (this.id === 'ranobes-ru') {
-      html = await this.safeFecth(this.site + '/index.php?do=search', {
+      result = await this.fetchPage(this.site + '/index.php?do=search', {
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
           Referer: this.site + '/',
@@ -644,9 +651,9 @@ export class RanobesPlugin implements Plugin.PluginBase {
     } else {
       const link = `${this.site}/search/${searchTerm}/page/${page}`;
       // the English site answers 404 when nothing is found
-      html = await this.safeFecth(link, undefined, true);
+      result = await this.fetchPage(link, undefined, true);
     }
-    return this.parseNovels(html);
+    return this.parseNovels(result.html, result.url);
   }
 }
 
