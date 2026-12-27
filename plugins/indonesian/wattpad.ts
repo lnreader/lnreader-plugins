@@ -1,5 +1,5 @@
-import { load as parseHTML } from 'cheerio';
 import { fetchApi } from '@libs/fetch';
+import { sanitizeHtml } from '@libs/sanitize';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
 import { Filters, FilterTypes } from '@libs/filterInputs';
@@ -22,7 +22,6 @@ type ApiPart = {
   title?: string;
   createDate?: string;
   modifyDate?: string;
-  draft?: boolean;
 };
 
 type ApiStory = {
@@ -31,9 +30,12 @@ type ApiStory = {
   description?: string;
   cover?: string;
   completed?: boolean;
+  mature?: boolean;
   tags?: string[];
+  categories?: number[];
   user?: { name?: string };
   parts?: ApiPart[];
+  numParts?: number;
 };
 
 type ApiList = { stories?: ApiStory[] };
@@ -63,81 +65,24 @@ const CATEGORIES: [number, string][] = [
   [19, 'Random'],
 ];
 
-/** Chapter bodies arrive as a bare HTML fragment; keep the markup, drop wrappers. */
-const cleanChapterHtml = (html: string, baseUrl: string): string => {
-  const $ = parseHTML(html);
-  const content = $('body').length ? $('body') : $.root();
-
-  content.find('script, style, ins, noscript, iframe').remove();
-
-  content.find('img').each((_, el) => {
-    const img = $(el);
-    const src = img.attr('src') || '';
-    // Wattpad leaves image placeholders with an empty src.
-    if (!src.trim()) {
-      img.remove();
-      return;
-    }
-    if (src.startsWith('data:')) return;
-    try {
-      img.attr(
-        'src',
-        new URL(src.startsWith('//') ? `https:${src}` : src, baseUrl).href,
-      );
-    } catch {
-      // Leave unparsable sources untouched instead of dropping the image.
-    }
-  });
-
-  content.find('*').each((_, el) => {
-    for (const name of Object.keys(el.attribs || {})) {
-      if (/^on/i.test(name)) $(el).removeAttr(name);
-    }
-  });
-
-  return content.html()?.trim() ?? '';
-};
-
 class WattpadPlugin implements Plugin.PluginBase {
   id = 'wattpad';
   name = 'Wattpad';
-  icon = 'src/id/wattpad/icon.png';
+  icon = 'src/id/wattpad/icon.png?v=4';
   site = `${SITE}/`;
-  version = '1.0.1';
-
-  filters = {
-    category: {
-      label: 'Category',
-      value: '',
-      type: FilterTypes.Picker,
-      options: [
-        { label: 'All', value: '' },
-        ...CATEGORIES.map(([value, label]) => ({
-          label,
-          value: String(value),
-        })),
-      ],
-    },
-  } satisfies Filters;
+  version = '1.0.3';
 
   private async fetchJson<T>(url: string): Promise<T> {
-    const response = await fetchApi(url, {
+    const res = await fetchApi(url, {
       headers: { Accept: 'application/json' },
     });
-    checkResponse(response);
-    return this.readJson<T>(await response.text(), url, response);
-  }
-
-  /** A challenge page answers HTML even to `Accept: application/json`. */
-  private readJson<T>(text: string, url: string, response: Response): T {
+    const text = await res.text();
+    assertNoChallenge(text, url, res.url);
+    checkResponse(res);
     try {
       return JSON.parse(text) as T;
     } catch {
-      assertNoChallenge(text, url, response.url);
-      throw createPluginError(PluginError.InvalidResponse, {
-        status: response.status,
-        url,
-      });
+      throw createPluginError(PluginError.InvalidResponse, { url });
     }
   }
 
@@ -186,14 +131,28 @@ class WattpadPlugin implements Plugin.PluginBase {
     }: Plugin.PopularNovelsOptions<typeof this.filters>,
   ): Promise<Plugin.NovelItem[]> {
     const category = filters?.category?.value;
-    // The API answers with an empty list for `filter=new` plus `category`, so
-    // category listings always stay on "hot".
+    // ponytail: `filter=new` combined with `category` returns nothing from the
+    // API, so a category listing stays on "hot". Split it when Wattpad fixes it.
     return this.fetchCards(
       pageNo,
       showLatestNovels && !category
         ? { filter: 'new' }
         : { filter: 'hot', ...(category ? { category } : {}) },
     );
+  }
+
+  async searchNovels(
+    searchTerm: string,
+    pageNo: number,
+  ): Promise<Plugin.NovelItem[]> {
+    const term = searchTerm.trim();
+    if (!term) return [];
+    return this.fetchCards(pageNo, { query: term });
+  }
+
+  private storyId(path: string): number | undefined {
+    const match = path.match(/story\/(\d+)/) || path.match(/\/(\d{4,})/);
+    return match ? Number(match[1]) : undefined;
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
@@ -203,23 +162,30 @@ class WattpadPlugin implements Plugin.PluginBase {
     }
 
     const url = `${API}/stories/${id}`;
-    const response = await fetchApi(url, {
+    const res = await fetchApi(url, {
       headers: { Accept: 'application/json' },
     });
+    const text = await res.text();
     // Wattpad answers 400 (not 404) for story ids that no longer exist.
-    if (response.status === 400 || response.status === 404) {
+    if (res.status === 400 || res.status === 404) {
       throw createPluginError(PluginError.NovelNotFound, {
-        status: response.status,
+        status: res.status,
         url: `${SITE}/story/${id}`,
       });
     }
-    checkResponse(response);
-    const story = this.readJson<ApiStory>(await response.text(), url, response);
+    assertNoChallenge(text, url, res.url);
+    checkResponse(res);
+    let story: ApiStory;
+    try {
+      story = JSON.parse(text) as ApiStory;
+    } catch {
+      throw createPluginError(PluginError.InvalidResponse, { url });
+    }
 
     const chapters: Plugin.ChapterItem[] = (story.parts || [])
-      .filter(part => part.id && !part.draft)
+      .filter(part => part.id && !(part as { draft?: boolean }).draft)
       .map((part, index) => ({
-        name: part.title?.trim() || `Part ${index + 1}`,
+        name: part.title?.trim() || `Bagian ${index + 1}`,
         path: String(part.id),
         chapterNumber: index + 1,
         releaseTime: (part.createDate || part.modifyDate)?.slice(0, 10),
@@ -246,48 +212,31 @@ class WattpadPlugin implements Plugin.PluginBase {
     }
 
     const url = `${SITE}/apiv2/storytext?id=${partId}`;
-    const response = await fetchApi(url);
-    const body = await response.text();
-    // A challenge page is HTML too - never render it as a chapter.
-    assertNoChallenge(body, url, response.url);
-    // Wattpad answers 400 (not 404) for ids that no longer exist.
-    if (response.status === 400 || response.status === 404) {
+    const res = await fetchApi(url);
+    const body = await res.text();
+    assertNoChallenge(body, url, res.url);
+
+    // Status first: 401/429/5xx must surface as sign-in/rate-limit/server errors,
+    // not as a deleted chapter. 404 is handled below as not found.
+    checkResponse(res, { notFoundCode: PluginError.ChapterNotFound });
+
+    // Wattpad answers a valid part with HTML and a missing/private part with a
+    // non-HTML body, both usually under 200.
+    const trimmed = body.trim();
+    if (!trimmed.startsWith('<')) {
       throw createPluginError(PluginError.ChapterNotFound, {
-        status: response.status,
-        url: `${SITE}/${partId}`,
-      });
-    }
-    // 429/503/401 must keep their own error codes instead of "not found".
-    checkResponse(response);
-    if (!body.trim().startsWith('<')) {
-      throw createPluginError(PluginError.InvalidResponse, {
-        status: response.status,
+        status: res.status,
         url,
       });
     }
 
-    const text = cleanChapterHtml(body, `${SITE}/${partId}`);
+    const text = sanitizeHtml(body, { baseUrl: `${SITE}/${partId}` });
     if (!text) {
       throw createPluginError(PluginError.EmptyContent, { url: chapterPath });
     }
     return text;
   }
 
-  async searchNovels(
-    searchTerm: string,
-    pageNo: number,
-  ): Promise<Plugin.NovelItem[]> {
-    const term = searchTerm.trim();
-    if (!term) return [];
-    return this.fetchCards(pageNo, { query: term });
-  }
-
-  private storyId(path: string): number | undefined {
-    const match = path.match(/story\/(\d+)/) || path.match(/\/(\d{4,})/);
-    return match ? Number(match[1]) : undefined;
-  }
-
-  /** Absolute URLs (EPUB cover) pass through; everything else resolves here. */
   resolveUrl = (path: string): string => {
     if (/^(?:https?:)?\/\//i.test(path)) {
       return path.replace(/^\/\//, 'https://');
@@ -296,6 +245,21 @@ class WattpadPlugin implements Plugin.PluginBase {
       ? `${SITE}/${path}`
       : `${SITE}/${path.replace(/^\/+/, '')}`;
   };
+
+  filters = {
+    category: {
+      label: 'Kategori',
+      value: '',
+      type: FilterTypes.Picker,
+      options: [
+        { label: 'Semua', value: '' },
+        ...CATEGORIES.map(([value, label]) => ({
+          label,
+          value: String(value),
+        })),
+      ],
+    },
+  } satisfies Filters;
 }
 
 export default new WattpadPlugin();
