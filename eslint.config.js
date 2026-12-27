@@ -153,6 +153,7 @@ export default tseslint.config(
       '@typescript-eslint/no-explicit-any': 'warn',
       '@typescript-eslint/ban-ts-comment': 'off',
       '@typescript-eslint/consistent-type-definitions': ['error', 'type'],
+      'no-throw-literal': 'error',
       'no-case-declarations': 'warn',
       'no-undef': 'error',
       'no-restricted-imports': [

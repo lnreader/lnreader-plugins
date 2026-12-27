@@ -12,7 +12,7 @@
 - `plugins/multi/`: intrinsically multi-language or server-based plugins.
 - `plugins/multisrc/<generator>/`: generator, template, `sources.json`, and custom assets (`plugins/<language>/*[*].ts` are disposable generated outputs).
 - `public/static/src/<language-code>/<plugin-id>/`: 96x96 PNG icons (short language code, e.g. `en`).
-- `src/types/plugin.ts`, `src/libs/`: canonical plugin interfaces and `@libs/*` runtime helpers.
+- `src/types/plugin.ts`, `src/types/constants.ts`, `src/libs/`: canonical plugin interfaces, `PluginError`/`NovelStatus` constants, and `@libs/*` runtime helpers.
 - `src/`: React/Vite playground; `scripts/`: build, manifest, publishing, and live-check tooling.
 - `BLACKLIST.json`: disallowed sources.
 
