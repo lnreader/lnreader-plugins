@@ -35,6 +35,9 @@ const CONTENTS_TITLE =
   /^(?:table of )?contents?$|^(?:índice|indice|sumário|contenido|sommaire|table des matières|inhalt|inhaltsverzeichnis|содержание|оглавление|目录|目錄|目次|mục lục|daftar isi|içindekiler)$/i;
 const CHAPTER_TITLE =
   /^(?:chapter|prologue|epilogue|interlude|afterword|foreword|part|volume|act|book|capítulo|capitolo|chapitre|kapitel|глава|пролог|эпилог|chương|bab|bölüm)(?![a-z])|^第.{1,6}[章話话回]/i;
+/** "Chapter 12" or "第12章" at the start of a title */
+const NUMBERED_TITLE =
+  /^(?:(第)\s*\d+|([^\s\d]+)(?:\s*\d+|\s+[ivxlc]+)(?![a-z\d]))/i;
 const CHAPTER_NUMBER = /^((?:chapter|part|act|book)\s*[\divxlc]+)\b/i;
 
 /** The Adventures of Sherlock Holmes, public domain */
@@ -220,12 +223,23 @@ class FlipHTML5Plugin implements Plugin.PluginBase {
         .forEach(edge => (count[edge] = (count[edge] || 0) + 1));
     });
     const enough = Math.max(4, pages.length * 0.05);
-    const isRunning = (line?: string) =>
-      line !== undefined &&
-      (/^[-–—\s]*\d*[-–—\s]*$/.test(line) || count[key(line)] >= enough);
+    const lastTitle: Record<string, string> = {};
+    const isRunning = (line?: string) => {
+      if (line === undefined) return false;
+      if (/^[-–—\s]*\d*[-–—\s]*$/.test(line)) return true;
+      if (!(count[key(line)] >= enough)) return false;
+      const title = CHAPTER_TITLE.test(line) && line.match(NUMBERED_TITLE);
+      if (!title) return true;
+      // "Chapter 1" and "Chapter 2" are titles, only the repetition on the next pages is not
+      const kind = title[1] || title[2];
+      if (lastTitle[kind] === title[0]) return true;
+      lastTitle[kind] = title[0];
+      return false;
+    };
     return linesOfPages.map(lines => {
       while (isRunning(lines[0])) lines.shift();
-      while (isRunning(lines[lines.length - 1])) lines.pop();
+      while (lines.length > 1 && isRunning(lines[lines.length - 1]))
+        lines.pop();
       return lines.join('\n');
     });
   }
