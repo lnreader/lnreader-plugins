@@ -42,7 +42,7 @@ jobs:
           cache: 'npm'
 
       - name: Install Dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Run Plugin Error Tests
         run: npm run test:plugin-error
@@ -51,4 +51,4 @@ jobs:
         run: npm run test:live-check
 
       - name: Run Plugin Typecheck Tooling Tests
-        run: node --test scripts/typecheck-plugins.test.js
+        run: npm run test:typecheck

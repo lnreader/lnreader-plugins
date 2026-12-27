@@ -85,6 +85,38 @@ const makeInit = async (init?: FetchInit) => {
   return init;
 };
 
+const SENSITIVE_HEADER_RE =
+  /^(?:cookie|authorization|proxy-authorization|x-api-key)$/i;
+
+const sanitizeInitForLog = (init?: FetchInit): FetchInit | undefined => {
+  if (!init?.headers) return init;
+  const sanitizedHeaders: Record<string, string | undefined> = {};
+  if (init.headers instanceof Headers) {
+    init.headers.forEach((value, key) => {
+      sanitizedHeaders[key] = SENSITIVE_HEADER_RE.test(key)
+        ? '[REDACTED]'
+        : value;
+    });
+  } else {
+    for (const [key, value] of Object.entries(init.headers)) {
+      sanitizedHeaders[key] = SENSITIVE_HEADER_RE.test(key)
+        ? '[REDACTED]'
+        : value;
+    }
+  }
+  return { ...init, headers: sanitizedHeaders };
+};
+
+const logFetch = (url: string, init?: FetchInit) => {
+  if (
+    typeof process !== 'undefined' &&
+    process.env?.LNREADER_QUIET_FETCH === '1'
+  ) {
+    return;
+  }
+  console.log(url, sanitizeInitForLog(init));
+};
+
 /**
  * Fetch with (Android) User Agent
  * @param url
@@ -93,7 +125,7 @@ const makeInit = async (init?: FetchInit) => {
  */
 export async function fetchApi(url: string, init?: FetchInit) {
   init = await makeInit(init);
-  console.log(url, init);
+  logFetch(url, init);
   return await fetch(url, init as RequestInit);
 }
 
@@ -106,7 +138,7 @@ export async function fetchApi(url: string, init?: FetchInit) {
  */
 export const fetchFile = async function (url: string, init?: FetchInit) {
   init = await makeInit(init);
-  console.log(url, init);
+  logFetch(url, init);
   try {
     const res = await fetch(url, init as RequestInit);
     if (!res.ok) return '';
@@ -131,7 +163,7 @@ export const fetchText = async function (
   encoding?: string,
 ): Promise<string> {
   init = await makeInit(init);
-  console.log(url, init);
+  logFetch(url, init);
   try {
     const res = await fetch(url, init as RequestInit);
     if (!res.ok) return '';
