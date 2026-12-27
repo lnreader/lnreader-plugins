@@ -60,6 +60,13 @@ to see if a generator already matches your target site's CMS):
    `plugins/multisrc/lightnovelwp/README.md` and `plugins/multisrc/madara/README.md` for examples).
 4. [Test your plugin](./testing.md) the same way you would a single-source one.
 
+To temporarily disable (park) a broken multisrc source without deleting its `sources.json` entry
+or filters, add `"broken": true` (or `"options": { "broken": true }`) to its entry in
+`sources.json`. Running `npm run build:multisrc` emits
+`plugins/<lang>/<name>[<generator>].broken.ts`, which is excluded from compilation, live checks,
+the playground, and manifest publishing. Remove the `broken` key when recovering a source (existing
+`options.down` fields in `sources.json` are informational and do not affect plugin generation).
+
 **Adding a new generator** (only if no existing generator's CMS matches your target site) is a
 larger undertaking — read an existing generator's `generator.js` and `template.ts` first to see the
 shape expected by `plugins/multisrc/generate-multisrc-plugins.js`, which drives all generators via

@@ -18,6 +18,7 @@ Review-time standards for LNReader plugins and repository tooling. Automated che
 
 - Edit `sources.json`, `template.ts`, filters, custom assets, or `generator.js` inside `plugins/multisrc/<generator>/` rather than generated `plugins/<language>/<name>[<generator>].ts` files.
 - Bump the generator's version increment field when changing a multisrc source URL or behavior, then run `npm run build:multisrc`.
+- To park an individual broken multisrc source without deleting its sources.json entry or filters, set `"broken": true` (or `"options": { "broken": true }`) in `sources.json`; `npm run build:multisrc` will emit `plugins/<language>/<name>[<generator>].broken.ts` and exclude it from production compilation and manifest publishing.
 - When migrating a multisrc source to standalone `plugins/<language>/<id>.ts`:
   1. Remove its entry from `plugins/multisrc/<generator>/sources.json` and any `plugins/multisrc/<generator>/custom/<id>/` assets.
   2. Move `public/static/multisrc/<generator>/<id>/icon.png` to `public/static/src/<short-language-code>/<id>/icon.png`.

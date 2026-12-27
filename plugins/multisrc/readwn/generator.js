@@ -36,5 +36,6 @@ export default plugin;
     lang: 'english',
     filename: source.sourceName,
     pluginScript,
+    broken: (source.broken ?? source.options?.broken) === true,
   };
 };

@@ -27,5 +27,6 @@ export default plugin;
     lang: metadata.options.lang,
     filename: metadata.sourceName,
     pluginScript,
+    broken: (metadata.broken ?? metadata.options?.broken) === true,
   };
 };

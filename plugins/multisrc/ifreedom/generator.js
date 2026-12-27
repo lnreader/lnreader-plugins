@@ -29,5 +29,6 @@ export default plugin;
     lang: 'russian',
     filename: metadata.sourceName,
     pluginScript,
+    broken: (metadata.broken ?? metadata.options?.broken) === true,
   };
 };

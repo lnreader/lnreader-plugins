@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "clean:multisrc": "find . -type f -wholename \"*plugins*\\[*\\]*.[t,j]s\" -delete",
-    "clean:multisrc:windows": "powershell -Command \"Get-ChildItem -Recurse -Include \\\"*].ts\\\",\\\"*].js\\\" | Where-Object { $_.FullName -like \\\"*plugins*\\\" } | Remove-Item\"",
+    "clean:multisrc:windows": "powershell -Command \"Get-ChildItem -Recurse -Include \\\"*].ts\\\",\\\"*].broken.ts\\\",\\\"*].js\\\" | Where-Object { $_.FullName -like \\\"*plugins*\\\" } | Remove-Item\"",
     "dev": "vite",
     "dev:start": "node ./plugins/multisrc/generate-multisrc-plugins.js && vite",
     "build:multisrc": "node ./plugins/multisrc/generate-multisrc-plugins.js",

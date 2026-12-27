@@ -56,5 +56,6 @@ export default plugin;
     lang: lang[metadata?.options?.lang || 'en'] || 'english',
     filename: metadata.sourceName,
     pluginScript,
+    broken: (metadata.broken ?? metadata.options?.broken) === true,
   };
 };
