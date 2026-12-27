@@ -18,7 +18,7 @@ class HexNovels implements Plugin.PluginBase {
   name = 'HexNovels';
   icon = 'src/ru/hexnovels/icon.png';
   site = 'https://hexnovels.me';
-  version = '1.1.0';
+  version = '1.1.1';
 
   // Paths are site-relative with a leading slash. Library entries saved by
   // 1.0.0 lack it, so accept both forms.
@@ -221,10 +221,16 @@ class HexNovels implements Plugin.PluginBase {
       const { id, title, number, volume, branchId, createdAt } = fields;
       if (!id || !title || !number || !volume || !branchId || !createdAt)
         continue;
+      // Router strings use JavaScript hex escapes (e.g. \x3C for "<").
+      // Preserve escaped backslashes so literal text like "\\x3C" stays intact.
+      const jsonTitle = title.replace(
+        /\\\\|\\x([\da-fA-F]{2})/g,
+        (match, hex) => (hex ? '\\u00' + hex : match),
+      );
       const chapterId = JSON.parse(id) as string;
       byId.set(chapterId, {
         id: chapterId,
-        title: JSON.parse(title),
+        title: JSON.parse(jsonTitle),
         number: parseFloat(number),
         volume: parseInt(volume, 10),
         branchId: JSON.parse(branchId),
