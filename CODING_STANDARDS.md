@@ -1,6 +1,6 @@
 # Coding Standards
 
-Review-time standards for LNReader plugins and repository tooling. Automated checks (`prettier`, `eslint`, and `tsc --project tsconfig.production.json --noEmit`) handle formatting, `type`-over-`interface`, restricted `@/lib/fetch*` imports, and Hermes globals.
+Review-time standards for LNReader plugins and repository tooling. Automated checks (`prettier`, `eslint`, and `node scripts/typecheck-plugins.js <plugin.ts>`) handle formatting, `type`-over-`interface`, restricted `@/lib/fetch*` imports, and Hermes globals.
 
 ## Plugin implementation
 

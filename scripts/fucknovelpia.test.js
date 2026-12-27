@@ -194,3 +194,165 @@ describe('FuckNovelpia parseChapter', () => {
     assert.ok(waits[0] > 0 && waits[0] <= 1000);
   });
 });
+
+const NOVEL_PAGE = `<!doctype html><html><head><title>Sample Novel</title>
+<script type="application/ld+json">{"@type":"Book","name":"Sample Novel","image":"https://example.com/c.jpg","description":"A summary.","author":{"name":"Someone"},"genre":["Action","Fantasy"]}</script></head>
+<body><h1>Sample Novel</h1><span class="status-badge">Ongoing</span>
+<ul id="chapter-list">
+<li data-ch="1"><a href="/chapter.php?hash=abc&ch=0001"><span class="chapter-item-main">Chapter 1</span></a></li>
+<li data-ch="2"><a href="/chapter.php?hash=abc&ch=0002"><span class="chapter-item-main">Chapter 2</span><span class="chapter-item-flag">IMG</span></a></li>
+</ul></body></html>`;
+
+// Invented wording: the site's real limit page has not been seen.
+const LIMIT_NOTICE = `<!doctype html><html><head><title>FuckNovelpia</title><script>ignored()</script></head>
+<body><nav><a href="/">Home</a></nav><main><h1>Daily limit reached</h1><p>LNReader users can open more novels tomorrow.</p></main><footer>Contact</footer></body></html>`;
+const LIMIT_MESSAGE =
+  'Site says: "Daily limit reached LNReader users can open more novels tomorrow." Logging in through WebView may raise the limit.';
+
+// Answer the site gave to a listing request on 2026-12-23, script shortened.
+const NGINX_403 = `<html>
+<head><title>403 Forbidden</title></head>
+<body>
+<center><h1>403 Forbidden</h1></center>
+<hr><center>nginx</center>
+<script>(function(){var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js';})();</script></body>
+</html>`;
+
+const CLOUDFLARE_1015 = `<!doctype html><html><head><title>Access denied | fucknovelpia.com used Cloudflare to restrict access</title></head>
+<body><h1>Error 1015</h1><h2>You are being rate limited</h2></body></html>`;
+
+describe('FuckNovelpia refused and limited pages', () => {
+  let plugin;
+  let answers;
+  let calls;
+  let originalFetch;
+
+  beforeEach(async () => {
+    originalFetch = globalThis.fetch;
+    calls = 0;
+    globalThis.fetch = async () =>
+      mockResponse(answers[Math.min(calls++, answers.length - 1)]);
+    plugin = await loadPlugin();
+    plugin.sleep = async () => undefined;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const novelError = async answer => {
+    answers = [answer];
+    let error;
+    await assert.rejects(
+      () => plugin.parseNovel('novel/sample'),
+      err => {
+        error = err;
+        return true;
+      },
+    );
+    assert.equal(calls, 1, 'a novel page must be requested only once');
+    return error;
+  };
+
+  it('parses a normal novel page', async () => {
+    answers = [{ body: NOVEL_PAGE }];
+    assert.deepEqual(await plugin.parseNovel('novel/sample'), {
+      path: 'novel/sample',
+      name: 'Sample Novel',
+      cover: 'https://example.com/c.jpg',
+      summary: 'A summary.',
+      author: 'Someone',
+      genres: 'Action,Fantasy',
+      status: 'Ongoing',
+      chapters: [
+        {
+          name: 'Chapter 1',
+          path: 'chapter.php?hash=abc&ch=0001',
+          chapterNumber: 1,
+        },
+        {
+          name: 'Chapter 2 [IMG]',
+          path: 'chapter.php?hash=abc&ch=0002',
+          chapterNumber: 2,
+        },
+      ],
+    });
+  });
+
+  it('keeps a novel page that has markup but no JSON-LD', async () => {
+    answers = [{ body: NOVEL_PAGE.replace(/<script[\s\S]*?<\/script>/, '') }];
+    const novel = await plugin.parseNovel('novel/sample');
+    assert.equal(novel.name, 'Sample Novel');
+    assert.equal(novel.chapters.length, 2);
+  });
+
+  for (const status of [200, 403, 429, 503]) {
+    it(`passes on a limit notice answered with ${status}`, async () => {
+      const err = await novelError({ status, body: LIMIT_NOTICE });
+      assert.equal(err.message, LIMIT_MESSAGE);
+      assert.equal(err.status, status);
+    });
+  }
+
+  it('does not mention logging in when the notice does not', async () => {
+    const err = await novelError({
+      body: '<html><body><p>Down for maintenance.</p></body></html>',
+    });
+    assert.equal(err.message, 'Site says: "Down for maintenance."');
+  });
+
+  it('shortens a long notice', async () => {
+    const err = await novelError({
+      body: `<html><body><p>${'word '.repeat(400)}</p></body></html>`,
+    });
+    assert.ok(err.message.length < 330);
+    assert.match(err.message, /word…"$/);
+  });
+
+  it('does not call a bare nginx 403 a Cloudflare check', async () => {
+    const err = await novelError({ status: 403, body: NGINX_403 });
+    assert.equal(
+      err.message,
+      'FuckNovelpia refused the request (403) without giving a reason. Try again later.',
+    );
+  });
+
+  it('keeps the Cloudflare message for a real check', async () => {
+    const hint =
+      'Cloudflare check required: open the source in WebView, complete the check, then retry.';
+    for (const answer of [
+      { status: 403, body: CHALLENGE_BODY },
+      { status: 429, body: CHALLENGE_BODY },
+      { status: 403, headers: { 'cf-mitigated': 'challenge' } },
+    ]) {
+      calls = 0;
+      const err = await novelError(answer);
+      assert.equal(err.code, PLUGIN_CLOUDFLARE);
+      assert.equal(err.message, hint);
+    }
+  });
+
+  it('tells the reader to wait after an ordinary 429', async () => {
+    const plain = await novelError({ status: 429 });
+    assert.match(plain.message, /Wait a few minutes/);
+    calls = 0;
+    const cloudflare = await novelError({ status: 429, body: CLOUDFLARE_1015 });
+    assert.equal(
+      cloudflare.message,
+      'Site says: "Error 1015 You are being rate limited"',
+    );
+  });
+
+  it('still retries a 429 once for lists and chapters', async () => {
+    answers = [
+      { status: 429 },
+      { body: '<div class="card-book"><a href="/novel/a">x</a></div>' },
+    ];
+    assert.equal((await plugin.searchNovels('a', 1)).length, 1);
+    assert.equal(calls, 2);
+    calls = 0;
+    answers = [{ status: 429 }, { body: NORMAL_CHAPTER }];
+    assert.match(await plugin.parseChapter('chapter.php?ch=1'), /sect/);
+    assert.equal(calls, 2);
+  });
+});

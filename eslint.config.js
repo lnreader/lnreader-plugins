@@ -153,6 +153,7 @@ export default tseslint.config(
       '@typescript-eslint/no-explicit-any': 'warn',
       '@typescript-eslint/ban-ts-comment': 'off',
       '@typescript-eslint/consistent-type-definitions': ['error', 'type'],
+      'no-throw-literal': 'error',
       'no-case-declarations': 'warn',
       'no-undef': 'error',
       'no-restricted-imports': [
@@ -168,6 +169,15 @@ export default tseslint.config(
               message: 'Use @libs/pluginError instead of @/lib/pluginError',
             },
           ],
+        },
+      ],
+      'no-restricted-syntax': [
+        'warn',
+        {
+          selector:
+            'PropertyDefinition[key.name!="site"] > CallExpression[callee.object.name="storage"][callee.property.name="get"], PropertyDefinition[key.name!="site"] > :not(ArrowFunctionExpression, FunctionExpression) CallExpression[callee.object.name="storage"][callee.property.name="get"]',
+          message:
+            'Read storage.get() inside plugin methods instead of a class field initializer so runtime pluginSettings toggles take effect without restarting the app.',
         },
       ],
     },

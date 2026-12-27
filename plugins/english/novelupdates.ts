@@ -1,12 +1,21 @@
 import { CheerioAPI, load as parseHTML } from 'cheerio';
+import { AnyNode } from 'domhandler';
 import { fetchApi } from '@libs/fetch';
 import { Filters, FilterTypes } from '@libs/filterInputs';
 import { Plugin } from '@/types/plugin';
 
+// Each translation group costs one extra request per novel refresh, so only
+// this many groups are looked up, a few at a time.
+const MAX_GROUP_LOOKUPS = 20;
+const PARALLEL_GROUP_LOOKUPS = 3;
+// Requests have no timeout of their own, so a stalled lookup must not hold back
+// the chapters for longer than this.
+const GROUP_LOOKUP_TIME_LIMIT_MS = 30000;
+
 class NovelUpdates implements Plugin.PluginBase {
   id = 'novelupdates';
   name = 'Novel Updates';
-  version = '0.9.12';
+  version = '0.9.13';
   icon = 'src/en/novelupdates/icon.png';
   customCSS = 'src/en/novelupdates/customCSS.css';
   site = 'https://www.novelupdates.com/';
@@ -108,6 +117,138 @@ class NovelUpdates implements Plugin.PluginBase {
     return this.parseNovels(loadedCheerio);
   }
 
+  private async postAjax(fields: Record<string, string>) {
+    const formData = new FormData();
+    Object.keys(fields).forEach(key => formData.append(key, fields[key]));
+
+    const response = await fetchApi(`${this.site}wp-admin/admin-ajax.php`, {
+      method: 'POST',
+      body: formData,
+    });
+    return { response, html: await response.text() };
+  }
+
+  private getReleasePath(loadedCheerio: CheerioAPI, row: AnyNode) {
+    // The first link is "Go to chapter page", the second is the release.
+    const href = loadedCheerio(row).find('a').first().next().attr('href');
+    if (!href) return undefined;
+    return (href.startsWith('http') ? href : 'https:' + href).replace(
+      this.site,
+      '',
+    );
+  }
+
+  private async fetchGroupData(fields: Record<string, string>) {
+    const { response, html } = await this.postAjax(fields);
+    this.assertNotBlocked(response, html, 'on the translation groups');
+    if (!response.ok || html.trim() === '0') {
+      throw new Error('Translation group lookup failed: ' + response.status);
+    }
+    return parseHTML(html);
+  }
+
+  /**
+   * Finds the translation group(s) of each release. The chapter list itself does
+   * not name them, so a lone group is applied to every chapter; otherwise the
+   * list is requested again once per group and matched by release path. When any
+   * lookup fails, no further ones are started and the whole search fails, so a
+   * joint release never carries only some of its groups. Past MAX_GROUP_LOOKUPS
+   * groups, releases are matched to the groups that were looked up.
+   */
+  private async findGroups(novelId: string, lookup: { stopped: boolean }) {
+    const groupsCheerio = await this.fetchGroupData({
+      action: 'nd_getgroupnovel',
+      mygrr: '0',
+      mypostid: novelId,
+    });
+    const groups: { id: string; name: string }[] = [];
+    groupsCheerio('div.checkbox').each((_, el) => {
+      const id = groupsCheerio(el)
+        .find('input.grp-filter-attr')
+        .attr('value')
+        ?.trim();
+      const name = groupsCheerio(el).text().replace(/\s+/g, ' ').trim();
+      if (id && name && !groups.some(group => group.id === id)) {
+        groups.push({ id, name });
+      }
+    });
+
+    if (groups.length === 1) {
+      return () => [groups[0].name];
+    }
+
+    // The app filters on the joined names, so their order must not depend on
+    // the order the site happens to list the groups in.
+    groups.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const queue = groups.slice(0, MAX_GROUP_LOOKUPS);
+    const pathsByGroup: Record<string, boolean>[] = queue.map(() => ({}));
+
+    let next = 0;
+    const lookUpGroups = async () => {
+      while (!lookup.stopped && next < queue.length) {
+        const index = next++;
+        try {
+          const releases = await this.fetchGroupData({
+            action: 'nd_getchapters',
+            mygrr: '0',
+            mygrpfilter: queue[index].id,
+            mypostid: novelId,
+          });
+          const rows = releases('li.sp_li_chp');
+          if (!rows.length && !releases('ol.sp_chp').length) {
+            throw new Error('Translation group lookup returned no list');
+          }
+          rows.each((_, el) => {
+            const path = this.getReleasePath(releases, el);
+            if (path) pathsByGroup[index][path] = true;
+          });
+        } catch (error) {
+          lookup.stopped = true;
+          throw error;
+        }
+      }
+    };
+    const lanes: Promise<void>[] = [];
+    for (let i = 0; i < PARALLEL_GROUP_LOOKUPS; i++) {
+      lanes.push(lookUpGroups());
+    }
+    await Promise.all(lanes);
+
+    return (path: string) =>
+      queue
+        .filter((_, index) => pathsByGroup[index][path])
+        .map(group => group.name)
+        .filter((name, index, all) => all.indexOf(name) === index);
+  }
+
+  /**
+   * Adds the translation group(s) to each chapter. Groups are optional: when the
+   * search fails or takes too long, no chapter is labelled.
+   */
+  private async addGroups(chapters: Plugin.ChapterItem[], novelId: string) {
+    const lookup = { stopped: false };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeLimit = new Promise<undefined>(resolve => {
+      timer = setTimeout(() => resolve(undefined), GROUP_LOOKUP_TIME_LIMIT_MS);
+    });
+    try {
+      const groupsOf = await Promise.race([
+        this.findGroups(novelId, lookup),
+        timeLimit,
+      ]);
+      if (!groupsOf) return;
+      chapters.forEach(chapter => {
+        const names = groupsOf(chapter.path);
+        if (names.length) chapter.scanlator = names;
+      });
+    } catch {
+      // The chapter list is complete without groups.
+    } finally {
+      lookup.stopped = true;
+      clearTimeout(timer);
+    }
+  }
+
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const url = this.site + novelPath;
     const response = await fetchApi(url);
@@ -167,21 +308,17 @@ class NovelUpdates implements Plugin.PluginBase {
       throw new Error('Novel id not found on series page.');
     }
 
-    const formData = new FormData();
-    formData.append('action', 'nd_getchapters');
-    formData.append('mygrr', '0');
-    formData.append('mypostid', novelId);
-
-    const chaptersResponse = await fetchApi(
-      `${this.site}wp-admin/admin-ajax.php`,
-      { method: 'POST', body: formData },
-    );
+    const { response: chaptersResponse, html: chaptersHtml } =
+      await this.postAjax({
+        action: 'nd_getchapters',
+        mygrr: '0',
+        mypostid: novelId,
+      });
     // The chapter AJAX endpoint is blocked separately from the series page:
     // Cloudflare answers the POST with a 403 challenge (sometimes with HTTP
     // 200), or WordPress replies "0" when the request never reaches the plugin
     // hook. Report the same WebView guidance rather than parsing a blocked
     // body into an empty chapter list.
-    const chaptersHtml = await chaptersResponse.text();
     this.assertNotBlocked(
       chaptersResponse,
       chaptersHtml,
@@ -209,16 +346,8 @@ class NovelUpdates implements Plugin.PluginBase {
         .replace(/\b\w/g, l => l.toUpperCase())
         .trim();
 
-      const chapterHref = chaptersCheerio(el)
-        .find('a')
-        .first()
-        .next()
-        .attr('href');
-      if (!chapterHref) return;
-
-      const chapterPath = (
-        chapterHref.startsWith('http') ? chapterHref : 'https:' + chapterHref
-      ).replace(this.site, '');
+      const chapterPath = this.getReleasePath(chaptersCheerio, el);
+      if (!chapterPath) return;
 
       chapters.push({
         name: chapterName,
@@ -227,6 +356,9 @@ class NovelUpdates implements Plugin.PluginBase {
     });
 
     novel.chapters = chapters.reverse();
+    if (chapters.length) {
+      await this.addGroups(chapters, novelId);
+    }
     return novel;
   }
 
@@ -453,7 +585,8 @@ class NovelUpdates implements Plugin.PluginBase {
               const content = data[String(mapping[contentKey])] as string;
               const notes = data[String(mapping[notesKey])] as string;
               const footnotes = data[String(mapping[footnotesKey])] as
-                string | undefined;
+                | string
+                | undefined;
               // Combine the parts with appropriate formatting
               chapterText =
                 content +

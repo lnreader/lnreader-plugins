@@ -16,10 +16,22 @@ using your plugin's own default filter values (the same values the app would sen
 npm run check:plugin -- plugins/english/yourPlugin.ts
 ```
 
+When using `pnpm`, invoke without the `--` separator:
+
+```sh
+pnpm run check:plugin plugins/english/yourPlugin.ts
+```
+
 You can check multiple plugins in one run:
 
 ```sh
 npm run check:plugin -- plugins/english/yourPlugin.ts plugins/english/anotherPlugin.ts
+```
+
+To exercise `pluginSettings` stored via `@libs/storage`, pass one or more `--setting key=value` flags (`true`/`false` are coerced to booleans; other values remain strings):
+
+```sh
+npm run check:plugin -- --setting hideLocked=true plugins/english/yourPlugin.ts
 ```
 
 Each step reports one of three outcomes:
