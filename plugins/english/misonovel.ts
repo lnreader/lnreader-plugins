@@ -376,6 +376,39 @@ class MisoNovelPlugin implements Plugin.PluginBase {
       throw createPluginError(PluginError.EmptyContent, { url });
     }
 
+    body
+      .find(
+        'script, style, iframe, object, embed, form, input, button, link, meta, base, svg, math',
+      )
+      .remove();
+    body.find('*').each((_, el) => {
+      const node = $(el);
+      const attribs =
+        'attribs' in el && el.attribs
+          ? (el.attribs as Record<string, string>)
+          : {};
+      Object.keys(attribs).forEach(attr => {
+        const lower = attr.toLowerCase();
+        if (
+          lower.startsWith('on') ||
+          lower === 'srcdoc' ||
+          lower === 'formaction'
+        ) {
+          node.removeAttr(attr);
+          return;
+        }
+        if (lower === 'href' || lower === 'src' || lower === 'xlink:href') {
+          const val = (attribs[attr] || '').trim();
+          const safe =
+            /^https?:\/\//i.test(val) ||
+            (val.startsWith('/') && !val.startsWith('//'));
+          if (!safe) {
+            node.removeAttr(attr);
+          }
+        }
+      });
+    });
+
     const heading = $('article h1').first().text().trim();
     const contentHtml = body.html()?.trim() || '';
     if (!contentHtml) {
