@@ -5,6 +5,7 @@ on:
     branches: [master]
     paths:
       - 'package-lock.json'
+      - '.github/workflows/lint.yml'
   pull_request:
     branches: [master]
     paths:
@@ -49,7 +50,7 @@ jobs:
           tmp_list="$(mktemp)"
           trap 'rm -f "${tmp_list}"' EXIT
           git diff -z --name-only --diff-filter=ACMR HEAD^1 HEAD -- \
-            '**/*.js' '**/*.cjs' '**/*.mjs' '**/*.ts' '**/*.tsx' \
+            ':(glob)**/*.js' ':(glob)**/*.cjs' ':(glob)**/*.mjs' ':(glob)**/*.ts' ':(glob)**/*.tsx' \
             ':!plugins/*/*\[*\]*.ts' > "${tmp_list}"
           mapfile -d '' -t changed_files < "${tmp_list}"
           if [ "${#changed_files[@]}" -gt 0 ]; then

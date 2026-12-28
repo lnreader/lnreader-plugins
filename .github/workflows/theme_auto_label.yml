@@ -28,8 +28,8 @@ jobs:
           ISSUE_BODY: ${{ github.event.issue.body }}
         run: |
           URL=$(echo "$ISSUE_BODY" | sed -n '/### Website URL/,+2p' | sed '1,2d' | tr -d '[:space:]')
-          echo "URL=$URL" >> "$GITHUB_OUTPUT"
-          echo "Using URL: \`$URL\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "URL=$URL" >> $GITHUB_OUTPUT
+          echo "Using URL: \`$URL\`" >> $GITHUB_STEP_SUMMARY
 
       - name: Get Base URL
         id: get_base_url
@@ -37,14 +37,14 @@ jobs:
           URL: ${{ steps.get_url.outputs.URL }}
         run: |
           BASE_URL=$(echo "$URL" | sed 's/https\?:\/\///' | cut -d'/' -f1)
-          echo "BASE_URL=$BASE_URL" >> "$GITHUB_OUTPUT"
-          echo "Using Base URL: \`$BASE_URL\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "BASE_URL=$BASE_URL" >> $GITHUB_OUTPUT
+          echo "Using Base URL: \`$BASE_URL\`" >> $GITHUB_STEP_SUMMARY
 
       - name: Get User Agent
         id: get_user_agent
         run: |
           CHROME_VERSION=$(curl -s https://chromiumdash.appspot.com/fetch_releases?channel=Stable\&platform=Windows\&num=1 | jq -r '.[0].version // "126.0.6478.36"')
-          echo "USER_AGENT=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$CHROME_VERSION Safari/537.36" >> "$GITHUB_OUTPUT"
+          echo "USER_AGENT=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$CHROME_VERSION Safari/537.36" >> $GITHUB_OUTPUT
 
       - name: Check Madara Theme
         id: check_madara
@@ -52,14 +52,14 @@ jobs:
           BASE_URL: ${{ steps.get_base_url.outputs.BASE_URL }}
           USER_AGENT: ${{ steps.get_user_agent.outputs.USER_AGENT }}
         run: |
-          echo "🔍 Checking for Madara theme..." >> "$GITHUB_STEP_SUMMARY"
+          echo "🔍 Checking for Madara theme..." >> $GITHUB_STEP_SUMMARY
           if curl --location --output /dev/null --silent --head --fail --max-time 10 "https://$BASE_URL/wp-content/themes/madara/style.css" -H "User-Agent: $USER_AGENT" 2>/dev/null || \
              curl --location --output /dev/null --silent --head --fail --max-time 10 "http://$BASE_URL/wp-content/themes/madara/style.css" -H "User-Agent: $USER_AGENT" 2>/dev/null; then
-            echo "madara=true" >> "$GITHUB_OUTPUT"
-            echo "✅ Madara Theme Detected" >> "$GITHUB_STEP_SUMMARY"
+            echo "madara=true" >> $GITHUB_OUTPUT
+            echo "✅ Madara Theme Detected" >> $GITHUB_STEP_SUMMARY
           else
-            echo "madara=false" >> "$GITHUB_OUTPUT"
-            echo "❌ Madara Theme Not Found" >> "$GITHUB_STEP_SUMMARY"
+            echo "madara=false" >> $GITHUB_OUTPUT
+            echo "❌ Madara Theme Not Found" >> $GITHUB_STEP_SUMMARY
           fi
 
       - name: Check Lightnovelwp Theme
@@ -69,14 +69,14 @@ jobs:
           BASE_URL: ${{ steps.get_base_url.outputs.BASE_URL }}
           USER_AGENT: ${{ steps.get_user_agent.outputs.USER_AGENT }}
         run: |
-          echo "🔍 Checking for Lightnovelwp theme..." >> "$GITHUB_STEP_SUMMARY"
+          echo "🔍 Checking for Lightnovelwp theme..." >> $GITHUB_STEP_SUMMARY
           if curl --location --output /dev/null --silent --head --fail --max-time 10 "https://$BASE_URL/wp-content/themes/lightnovel/style.css" -H "User-Agent: $USER_AGENT" 2>/dev/null || \
              curl --location --output /dev/null --silent --head --fail --max-time 10 "http://$BASE_URL/wp-content/themes/lightnovel/style.css" -H "User-Agent: $USER_AGENT" 2>/dev/null; then
-            echo "lighnovelwp=true" >> "$GITHUB_OUTPUT"
-            echo "✅ Lightnovelwp Theme Detected" >> "$GITHUB_STEP_SUMMARY"
+            echo "lighnovelwp=true" >> $GITHUB_OUTPUT
+            echo "✅ Lightnovelwp Theme Detected" >> $GITHUB_STEP_SUMMARY
           else
-            echo "lighnovelwp=false" >> "$GITHUB_OUTPUT"
-            echo "❌ Lightnovelwp Theme Not Found" >> "$GITHUB_STEP_SUMMARY"
+            echo "lighnovelwp=false" >> $GITHUB_OUTPUT
+            echo "❌ Lightnovelwp Theme Not Found" >> $GITHUB_STEP_SUMMARY
           fi
 
       - name: Check HotNovelPub Theme
@@ -86,14 +86,14 @@ jobs:
           BASE_URL: ${{ steps.get_base_url.outputs.BASE_URL }}
           USER_AGENT: ${{ steps.get_user_agent.outputs.USER_AGENT }}
         run: |
-          echo "🔍 Checking for HotNovelPub theme..." >> "$GITHUB_STEP_SUMMARY"
+          echo "🔍 Checking for HotNovelPub theme..." >> $GITHUB_STEP_SUMMARY
           if curl --location --silent --fail --max-time 10 "https://api.$BASE_URL" -H "User-Agent: $USER_AGENT" 2>/dev/null | grep -q "Hello\!" || \
              curl --location --silent --fail --max-time 10 "http://api.$BASE_URL" -H "User-Agent: $USER_AGENT" 2>/dev/null | grep -q "Hello\!"; then
-            echo "hotnovelpub=true" >> "$GITHUB_OUTPUT"
-            echo "✅ HotNovelPub Theme Detected" >> "$GITHUB_STEP_SUMMARY"
+            echo "hotnovelpub=true" >> $GITHUB_OUTPUT
+            echo "✅ HotNovelPub Theme Detected" >> $GITHUB_STEP_SUMMARY
           else
-            echo "hotnovelpub=false" >> "$GITHUB_OUTPUT"
-            echo "❌ HotNovelPub Theme Not Found" >> "$GITHUB_STEP_SUMMARY"
+            echo "hotnovelpub=false" >> $GITHUB_OUTPUT
+            echo "❌ HotNovelPub Theme Not Found" >> $GITHUB_STEP_SUMMARY
           fi
 
       - name: Check Fictioneer Theme
@@ -103,14 +103,14 @@ jobs:
           BASE_URL: ${{ steps.get_base_url.outputs.BASE_URL }}
           USER_AGENT: ${{ steps.get_user_agent.outputs.USER_AGENT }}
         run: |
-          echo "🔍 Checking for Fictioneer theme..." >> "$GITHUB_STEP_SUMMARY"
+          echo "🔍 Checking for Fictioneer theme..." >> $GITHUB_STEP_SUMMARY
           if curl --location --output /dev/null --silent --head --fail --max-time 10 "https://$BASE_URL/wp-content/themes/fictioneer/css/application.css" -H "User-Agent: $USER_AGENT" 2>/dev/null || \
              curl --location --output /dev/null --silent --head --fail --max-time 10 "http://$BASE_URL/wp-content/themes/fictioneer/css/application.css" -H "User-Agent: $USER_AGENT" 2>/dev/null; then
-            echo "fictioneer=true" >> "$GITHUB_OUTPUT"
-            echo "✅ Fictioneer Theme Detected" >> "$GITHUB_STEP_SUMMARY"
+            echo "fictioneer=true" >> $GITHUB_OUTPUT
+            echo "✅ Fictioneer Theme Detected" >> $GITHUB_STEP_SUMMARY
           else
-            echo "fictioneer=false" >> "$GITHUB_OUTPUT"
-            echo "❌ Fictioneer Theme Not Found" >> "$GITHUB_STEP_SUMMARY"
+            echo "fictioneer=false" >> $GITHUB_OUTPUT
+            echo "❌ Fictioneer Theme Not Found" >> $GITHUB_STEP_SUMMARY
           fi
 
       - name: Check Novel Fire Theme
@@ -120,14 +120,14 @@ jobs:
           BASE_URL: ${{ steps.get_base_url.outputs.BASE_URL }}
           USER_AGENT: ${{ steps.get_user_agent.outputs.USER_AGENT }}
         run: |
-          echo "🔍 Checking for Novel Fire theme..." >> "$GITHUB_STEP_SUMMARY"
+          echo "🔍 Checking for Novel Fire theme..." >> $GITHUB_STEP_SUMMARY
           if curl --location --output /dev/null --silent --head --fail --max-time 10 "https://$BASE_URL/frontend/js/appsettings.min.js" -H "User-Agent: $USER_AGENT" 2>/dev/null || \
              curl --location --output /dev/null --silent --head --fail --max-time 10 "http://$BASE_URL/frontend/js/appsettings.min.js" -H "User-Agent: $USER_AGENT" 2>/dev/null; then
-            echo "novel_fire=true" >> "$GITHUB_OUTPUT"
-            echo "✅ Novel Fire Theme Detected" >> "$GITHUB_STEP_SUMMARY"
+            echo "novel_fire=true" >> $GITHUB_OUTPUT
+            echo "✅ Novel Fire Theme Detected" >> $GITHUB_STEP_SUMMARY
           else
-            echo "novel_fire=false" >> "$GITHUB_OUTPUT"
-            echo "❌ Novel Fire Theme Not Found" >> "$GITHUB_STEP_SUMMARY"
+            echo "novel_fire=false" >> $GITHUB_OUTPUT
+            echo "❌ Novel Fire Theme Not Found" >> $GITHUB_STEP_SUMMARY
           fi
 
       - name: Add Theme Label To Issue
@@ -148,26 +148,26 @@ jobs:
           [[ "$FICTIONEER" == "true" ]] && ((MATCH_COUNT+=1))
           [[ "$NOVEL_FIRE" == "true" ]] && ((MATCH_COUNT+=1))
 
-          echo "## Theme Detection Result" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Theme Detection Result" >> $GITHUB_STEP_SUMMARY
           if (( MATCH_COUNT > 1 )); then
-            echo "⚠️ Multiple themes detected ($MATCH_COUNT)." >> "$GITHUB_STEP_SUMMARY"
+            echo "⚠️ Multiple themes detected ($MATCH_COUNT)." >> $GITHUB_STEP_SUMMARY
           else
             if [[ "$MADARA" == "true" ]]; then
-              echo "🏷️ Adding label: theme: madara" >> "$GITHUB_STEP_SUMMARY"
-              gh issue edit "$ISSUE_NUMBER" --add-label "theme: madara" -R "$REPO"
+              echo "🏷️ Adding label: theme: madara" >> $GITHUB_STEP_SUMMARY
+              gh issue edit $ISSUE_NUMBER --add-label "theme: madara" -R $REPO
             elif [[ "$LIGHNOVELWP" == "true" ]]; then
-              echo "🏷️ Adding label: theme: lighnovelwp" >> "$GITHUB_STEP_SUMMARY"
-              gh issue edit "$ISSUE_NUMBER" --add-label "theme: lighnovelwp" -R "$REPO"
+              echo "🏷️ Adding label: theme: lighnovelwp" >> $GITHUB_STEP_SUMMARY
+              gh issue edit $ISSUE_NUMBER --add-label "theme: lighnovelwp" -R $REPO
             elif [[ "$HOTNOVELPUB" == "true" ]]; then
-              echo "🏷️ Adding label: theme: hotnovelpub" >> "$GITHUB_STEP_SUMMARY"
-              gh issue edit "$ISSUE_NUMBER" --add-label "theme: hotnovelpub" -R "$REPO"
+              echo "🏷️ Adding label: theme: hotnovelpub" >> $GITHUB_STEP_SUMMARY
+              gh issue edit $ISSUE_NUMBER --add-label "theme: hotnovelpub" -R $REPO
             elif [[ "$FICTIONEER" == "true" ]]; then
-              echo "🏷️ Adding label: theme: fictioneer" >> "$GITHUB_STEP_SUMMARY"
-              gh issue edit "$ISSUE_NUMBER" --add-label "theme: fictioneer" -R "$REPO"
+              echo "🏷️ Adding label: theme: fictioneer" >> $GITHUB_STEP_SUMMARY
+              gh issue edit $ISSUE_NUMBER --add-label "theme: fictioneer" -R $REPO
             elif [[ "$NOVEL_FIRE" == "true" ]]; then
-              echo "🏷️ Adding label: theme: novel fire" >> "$GITHUB_STEP_SUMMARY"
-              gh issue edit "$ISSUE_NUMBER" --add-label "theme: novel fire" -R "$REPO"
+              echo "🏷️ Adding label: theme: novel fire" >> $GITHUB_STEP_SUMMARY
+              gh issue edit $ISSUE_NUMBER --add-label "theme: novel fire" -R $REPO
             else
-              echo "❌ No Theme Detected" >> "$GITHUB_STEP_SUMMARY"
+              echo "❌ No Theme Detected" >> $GITHUB_STEP_SUMMARY
             fi
           fi
