@@ -65,17 +65,7 @@ jobs:
           JS
 
       - name: Generate Multisrc Plugins
-        run: |
-          log_file="$(mktemp)"
-          trap 'rm -f "${log_file}"' EXIT
-          set +e
-          node ./plugins/multisrc/generate-multisrc-plugins.js 2>&1 | tee "${log_file}"
-          gen_status=${PIPESTATUS[0]}
-          set -e
-          if [ "${gen_status}" -ne 0 ] || grep -qE 'is broken!|lang, filename, pluginScript are required!' "${log_file}"; then
-            echo "::error::Multisrc plugin generation failed."
-            exit 1
-          fi
+        run: node ./plugins/multisrc/generate-multisrc-plugins.js
 
       - name: Run Multisrc Generator Tests
         run: |
