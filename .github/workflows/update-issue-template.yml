@@ -17,7 +17,9 @@ jobs:
   update_template:
     name: Update Issue Template
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
+      actions: write
       contents: write
     if: |
       github.repository == 'LNReader/lnreader-plugins' &&
@@ -38,10 +40,18 @@ jobs:
         run: node ./.github/scripts/generate-issue-template-options.cjs
 
       - name: Commit And Push Changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           if git diff --quiet -- .github/ISSUE_TEMPLATE/report_issue.yml .github/scripts/keys.json; then
             echo "No issue template changes to commit." >> "$GITHUB_STEP_SUMMARY"
             exit 0
+          fi
+
+          keys_changed=false
+          if ! git diff --quiet -- .github/scripts/keys.json; then
+            keys_changed=true
           fi
 
           git config user.name "github-actions[bot]"
@@ -49,3 +59,7 @@ jobs:
           git add .github/ISSUE_TEMPLATE/report_issue.yml .github/scripts/keys.json
           git commit -m "chore: update issue template plugin options [skip ci]"
           git push origin HEAD:master
+
+          if [ "$keys_changed" = "true" ]; then
+            gh api --method POST "repos/$REPOSITORY/actions/workflows/generate-issue-index.yml/dispatches" -f ref=master
+          fi

@@ -16,20 +16,32 @@ on:
       - .github/scripts/generate-issue-index.cjs
       - .github/scripts/keys.json
       - .github/workflows/generate-issue-index.yml
-  workflow_run:
-    workflows: ['Update Issue Template']
-    types: [completed]
 
 permissions: {}
 
 concurrency:
   group: plugin-issue-index
   cancel-in-progress: false
-  queue: max
 
 jobs:
   generate-and-publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.repository == 'LNReader/lnreader-plugins') ||
+      (
+        github.event_name == 'issues' && (
+          ((github.event.action == 'labeled' || github.event.action == 'unlabeled') && (
+            startsWith(github.event.label.name, 'plugin: ') ||
+            startsWith(github.event.label.name, 'severity: ')
+          )) ||
+          ((github.event.action == 'opened' || github.event.action == 'reopened' || github.event.action == 'edited' || github.event.action == 'closed' || github.event.action == 'deleted') && (
+            !contains(github.event.issue.labels.*.name, 'plugin request') ||
+            contains(toJSON(github.event.issue.labels.*.name), '"plugin: ')
+          ))
+        )
+      )
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write
       issues: read
