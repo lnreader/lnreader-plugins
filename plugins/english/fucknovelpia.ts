@@ -25,7 +25,7 @@ class FuckNovelpia implements Plugin.PluginBase {
   name = 'FuckNovelpia';
   icon = 'src/en/fucknovelpia/icon.png';
   site = 'https://fucknovelpia.com/';
-  version = '1.1.7';
+  version = '1.1.8';
 
   lastChapterFetchAt = 0;
 
@@ -67,6 +67,9 @@ class FuckNovelpia implements Plugin.PluginBase {
   // pages also load Cloudflare's jsd script from that path. The site's own
   // refusals carry that script too (a bare nginx 403, seen 2026-12-23) and are
   // not a Cloudflare check, so report what the site said instead.
+  //
+  // A 200 "[NOTICE] Nekori Is Disabled" page is the exception: it is built to
+  // parse as real content, so it is checked here rather than in the parsers.
   throwIfBlocked(
     response: Response,
     body: string,
@@ -98,7 +101,41 @@ class FuckNovelpia implements Plugin.PluginBase {
         response.url || url,
       );
     }
+    const noticeMessage = this.nekoriNoticeMessage(body);
+    if (noticeMessage) {
+      throw createPluginError(PluginError.InvalidResponse, {
+        status: response.status,
+        message: noticeMessage,
+        url: response.url || url,
+      });
+    }
     assertNoChallenge(body, url, response.url, hint);
+  }
+
+  // Clients the site takes for Nekori — for example an agent that names
+  // Nekori (seen 2026-12-28) — get a 200 "[NOTICE] Nekori Is Disabled" page
+  // instead of the page they asked for, on list and novel pages alike
+  // (issue #3069). The page is built to parse as a valid one-item list /
+  // one-chapter Book, so the markup checks elsewhere cannot tell it apart;
+  // its title is the only marker it shares across both forms. Report what
+  // the site says instead of returning the fake entry. The block itself is
+  // left alone: the plugin does not override the agent (above), so an
+  // official LNReader agent never sees this page.
+  nekoriNoticeMessage(body: string): string {
+    if (!/<title[^>]*>\s*\[NOTICE\]\s*Nekori Is Disabled/i.test(body)) {
+      return '';
+    }
+    const $ = parseHTML(body);
+    const summary = $('.hero-summary')
+      .first()
+      .text()
+      .replace(/\s+/g, ' ')
+      .trim();
+    const text =
+      summary ||
+      $('h1').first().text().trim() ||
+      $('title').first().text().trim();
+    return text ? `Site says: "${text}"` : '';
   }
 
   // The readable text of a page that is not the one we asked for, or '' when it
