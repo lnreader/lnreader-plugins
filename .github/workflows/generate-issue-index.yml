@@ -30,11 +30,14 @@ jobs:
       (github.event_name == 'push' && github.repository == 'LNReader/lnreader-plugins') ||
       (
         github.event_name == 'issues' && (
+          github.event.action == 'edited' ||
+          github.event.action == 'closed' ||
+          github.event.action == 'deleted' ||
           ((github.event.action == 'labeled' || github.event.action == 'unlabeled') && (
             startsWith(github.event.label.name, 'plugin: ') ||
             startsWith(github.event.label.name, 'severity: ')
           )) ||
-          ((github.event.action == 'opened' || github.event.action == 'reopened' || github.event.action == 'edited' || github.event.action == 'closed' || github.event.action == 'deleted') && (
+          ((github.event.action == 'opened' || github.event.action == 'reopened') && (
             !contains(github.event.issue.labels.*.name, 'plugin request') ||
             contains(toJSON(github.event.issue.labels.*.name), '"plugin: ')
           ))

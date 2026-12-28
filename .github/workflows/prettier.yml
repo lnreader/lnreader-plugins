@@ -4,7 +4,10 @@ on:
   pull_request:
     branches: [master]
     paths:
-      - 'src/**/*.{ts,tsx,js,css}'
+      - 'src/**/*.ts'
+      - 'src/**/*.tsx'
+      - 'src/**/*.js'
+      - 'src/**/*.css'
       - 'plugins/**/*.ts'
       - '!plugins/*/*\[*\]*.ts'
       - 'scripts/**/*.js'
