@@ -153,13 +153,13 @@ class ExamplePlugin implements Plugin.PluginBase {
 
 #### PluginBase::version
 
-Version of your plugin formatted according to [semver2.0 spec](https://semver.org/) i.e. `<major>.<minor>.<patch>`
+Version of your plugin formatted according to [semver2.0 spec](https://semver.org/) i.e. `<major>.<minor>.<patch>`. See also [`CODING_STANDARDS.md`](../CODING_STANDARDS.md#plugin-implementation).
 
 Where
 
-- `patch` increments on small fixes that fix the plugin (like site changed a selector, filter had a typo etc.)
-- `minor` increments on fixes that improve the plugin (like adding/removing filters, adding search options etc.)
-- `major` increments on fixes that fix the major issues with the plugin (like changing site link)
+- `patch` increments on compatibility and bug fixes (selector updates, broken-chapter fixes, typos, etc.)
+- `minor` increments on new features, filters, settings, or metadata improvements
+- `major` increments on breaking site or domain rewrites
 
 ###### Example
 
