@@ -581,15 +581,6 @@
     }
   },
   {
-    "id": "boxnovel",
-    "sourceSite": "https://novelnice.com/",
-    "sourceName": "BoxNovel",
-    "options": {
-      "lang": "English",
-      "useNewChapterEndpoint": true
-    }
-  },
-  {
     "id": "novelnice",
     "sourceSite": "https://novelnice.com/",
     "sourceName": "Novel Nice",
