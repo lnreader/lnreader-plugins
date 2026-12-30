@@ -19,8 +19,8 @@ class HakoPlugin implements Plugin.PluginBase {
   id = 'ln.hako';
   name = 'Hako';
   icon = 'src/vi/hakolightnovel/icon.png';
-  site = 'https://ln.hako.vn';
-  version = '1.2.1';
+  site = 'https://docln.sbs';
+  version = '1.2.2';
   parseNovels(url: string) {
     return fetchApi(url)
       .then(res => res.text())
