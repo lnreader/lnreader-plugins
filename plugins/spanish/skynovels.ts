@@ -19,8 +19,7 @@ class SkyNovels implements Plugin.PluginBase {
   apiSite = 'https://api.skynovels.net/v1/';
   version = '2.0.0';
   icon = 'src/es/skynovels/icon.png';
-  sessionId = '';
-  keys: Record<string, string> = {};
+  session?: Promise<Session>;
   filters = {
     order: {
       type: FilterTypes.Picker,
@@ -272,23 +271,35 @@ class SkyNovels implements Plugin.PluginBase {
     });
   }
 
-  async startSession(): Promise<void> {
+  async startSession(): Promise<Session> {
     const session = await this.getJson<ReadSession>('chapters/key/session', {
       method: 'POST',
     });
-    this.sessionId = session.session_id;
-    this.keys = { [session.secret_id]: session.key };
+    return {
+      id: session.session_id,
+      keys: { [session.secret_id]: session.key },
+    };
   }
 
-  async getKey(secretId: string): Promise<string> {
-    if (!this.keys[secretId]) {
+  getSession(): Promise<Session> {
+    if (!this.session) {
+      this.session = this.startSession().catch(error => {
+        this.session = undefined;
+        throw error;
+      });
+    }
+    return this.session;
+  }
+
+  async getKey(session: Session, secretId: string): Promise<string> {
+    if (!session.keys[secretId]) {
       const body = await this.getJson<ReadKey>(
         `chapters/key?secret_id=${encodeURIComponent(secretId)}`,
-        { headers: { 'X-Sky-Read-Session': this.sessionId } },
+        { headers: { 'X-Sky-Read-Session': session.id } },
       );
-      this.keys[body.secret_id] = body.key;
+      session.keys[body.secret_id] = body.key;
     }
-    return this.keys[secretId];
+    return session.keys[secretId];
   }
 
   decodeBase64(value: string): Uint8Array {
@@ -297,16 +308,17 @@ class SkyNovels implements Plugin.PluginBase {
     return Uint8Array.from(atob(padded), char => char.charCodeAt(0));
   }
 
-  async openChapter(chapterId: string): Promise<ChapterDetail> {
-    if (!this.sessionId) await this.startSession();
-
+  async openChapter(
+    chapterId: string,
+    session: Session,
+  ): Promise<ChapterDetail> {
     const chapter = await this.getJson<ChapterDetail>(
       `chapters/${chapterId}`,
       {
         headers: {
           'Cache-Control': 'no-cache',
           'X-Sky-Content': 'a256gcm.1',
-          'X-Sky-Read-Session': this.sessionId,
+          'X-Sky-Read-Session': session.id,
         },
       },
       { notFoundCode: PluginError.ChapterNotFound },
@@ -314,8 +326,8 @@ class SkyNovels implements Plugin.PluginBase {
     const sealed = chapter.sealed;
     if (!sealed) return chapter;
 
-    const key = await this.getKey(sealed.secret_id);
-    const aad = `sky:rd:v1:s${this.sessionId}:${chapterId}:${sealed.key_version}`;
+    const key = await this.getKey(session, sealed.secret_id);
+    const aad = `sky:rd:v1:s${session.id}:${chapterId}:${sealed.key_version}`;
     try {
       const decrypted = gcm(
         this.decodeBase64(key),
@@ -342,15 +354,16 @@ class SkyNovels implements Plugin.PluginBase {
   async parseChapter(chapterPath: string): Promise<string> {
     const chapterId = chapterPath.split('/')[3];
 
+    const session = this.getSession();
     let chapter: ChapterDetail | undefined;
     try {
-      chapter = await this.openChapter(chapterId);
+      chapter = await this.openChapter(chapterId, await session);
     } catch (error) {
       if (!this.canRetry(error)) throw error;
     }
     if (!chapter || chapter.withheld === 'key_required') {
-      this.sessionId = '';
-      chapter = await this.openChapter(chapterId);
+      if (this.session === session) this.session = undefined;
+      chapter = await this.openChapter(chapterId, await this.getSession());
     }
 
     if (!chapter.content?.paragraphs.length) {
@@ -369,25 +382,42 @@ class SkyNovels implements Plugin.PluginBase {
         : paragraphs
             .join('\n')
             .split(/\n+/)
-            .map(line => `<p>${line}</p>`)
+            .map(line => `<p>${this.escapeText(line)}</p>`)
             .join('\n');
 
     if (chapter.title) {
-      text = `<h1>${chapter.title}</h1>\n${text}`;
+      text = `<h1>${this.escapeHtml(chapter.title)}</h1>\n${text}`;
     }
 
     if (chapter.author_note) {
-      text += `<hr><p>${chapter.author_note.replace(/\n/g, '<br>')}</p>`;
+      text += `<hr><p>${this.escapeText(chapter.author_note).replace(/\n/g, '<br>')}</p>`;
     }
 
     return this.formatMarkdown(text);
   }
 
+  escapeHtml(text: string): string {
+    return text
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  escapeText(text: string): string {
+    return text.replace(
+      /<(?!\/?(?:a|b|blockquote|br|code|del|div|em|h[1-6]|hr|i|img|li|mark|ol|p|pre|s|small|span|strike|strong|sub|sup|table|tbody|td|tfoot|th|thead|tr|u|ul)(?=[\s/>]))/gi,
+      '&lt;',
+    );
+  }
+
   formatMarkdown(html: string): string {
+    const tags: string[] = [];
     return html
+      .replace(/<[^>]*>/g, tag => `\uE000${tags.push(tag) - 1}\uE000`)
       .replace(/\*\*\*([^*\n]+)\*\*\*/g, '<strong><em>$1</em></strong>')
       .replace(/\*\*\s*([^*\n]+?)\s*\*\*/g, '<strong>$1</strong>')
-      .replace(/\*([^\s*](?:[^*\n]*[^\s*])?)\*/g, '<em>$1</em>');
+      .replace(/\*([^\s*](?:[^*\n]*[^\s*])?)\*/g, '<em>$1</em>')
+      .replace(/\uE000(\d+)\uE000/g, (_, index) => tags[Number(index)]);
   }
 
   async searchNovels(
@@ -455,6 +485,11 @@ type ReadKey = {
 
 type ReadSession = ReadKey & {
   session_id: string;
+};
+
+type Session = {
+  id: string;
+  keys: Record<string, string>;
 };
 
 type ChapterDetail = {
