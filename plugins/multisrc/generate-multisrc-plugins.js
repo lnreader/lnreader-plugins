@@ -6,6 +6,7 @@ import { pathToFileURL } from 'url';
 //   lang: string;
 //   filename: string;
 //   pluginScript: string;
+//   broken?: boolean;
 // };
 
 // export type ScrpitGeneratorFunction = () => GeneratedScript[];
@@ -29,19 +30,32 @@ const generate = async name => {
     }
     const sources = generateAll();
     let hasInvalidSource = false;
+    let brokenCount = 0;
     for (let source of sources) {
-      const { lang, filename, pluginScript } = source;
+      const { lang, filename, pluginScript, broken } = source;
       if (!lang || !filename || !pluginScript) {
         console.error(name, ': lang, filename, pluginScript are required!');
         hasInvalidSource = true;
         continue;
       }
-      const filePath = path.join(
-        PLUGINS_DIR,
-        lang.toLowerCase(),
-        filename.replace(/[\s-.]+/g, '') + `[${name}].ts`,
+      const isBroken = broken === true;
+      const langDir = path.join(PLUGINS_DIR, lang.toLowerCase());
+      const baseFilename = filename.replace(/[\s-.]+/g, '') + `[${name}]`;
+      const activePath = path.join(langDir, `${baseFilename}.ts`);
+      const brokenPath = path.join(langDir, `${baseFilename}.broken.ts`);
+      if (isBroken) {
+        brokenCount += 1;
+        fs.rmSync(activePath, { force: true });
+        fs.writeFileSync(brokenPath, pluginScript, { encoding: 'utf-8' });
+      } else {
+        fs.rmSync(brokenPath, { force: true });
+        fs.writeFileSync(activePath, pluginScript, { encoding: 'utf-8' });
+      }
+    }
+    if (brokenCount > 0) {
+      console.log(
+        `[${name}] Parked ${brokenCount} broken source(s) (*.broken.ts)`,
       );
-      fs.writeFileSync(filePath, pluginScript, { encoding: 'utf-8' });
     }
     return !hasInvalidSource;
   } catch (e) {

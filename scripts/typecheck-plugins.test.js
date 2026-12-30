@@ -14,6 +14,7 @@ describe('typecheck-plugins', () => {
     const filtered = filterCheckablePlugins([
       'plugins/english/novellunar.ts',
       'plugins/english/old.broken.ts',
+      'plugins/english/BrokenSite[madara].broken.ts',
       'plugins/multisrc/madara/template.ts',
       'plugins/english/FreeWebNovel[readnovelfull].ts',
       'scripts/live-check-plugin.js',
@@ -33,6 +34,7 @@ describe('typecheck-plugins', () => {
   it('skips cleanly when no checkable plugins are provided', () => {
     const res = typecheckPlugins([
       'plugins/english/old.broken.ts',
+      'plugins/english/BrokenSite[madara].broken.ts',
       'plugins/multisrc/madara/template.ts',
     ]);
     assert.equal(res.ok, true);

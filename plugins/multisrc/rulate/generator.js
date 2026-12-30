@@ -45,5 +45,6 @@ export default plugin;
     lang: 'russian',
     filename: source.sourceName,
     pluginScript,
+    broken: (source.broken ?? source.options?.broken) === true,
   };
 };

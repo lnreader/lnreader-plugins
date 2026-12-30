@@ -12,6 +12,7 @@
     "id": "allnovel",
     "sourceSite": "https://novelfull.com/",
     "sourceName": "AllNovel",
+    "broken": true,
     "options": {
       "latestPage": "latest-release-novel",
       "searchPage": "search",
@@ -37,6 +38,7 @@
     "id": "novelfull",
     "sourceSite": "https://novelfull.com/",
     "sourceName": "NovelFull",
+    "broken": true,
     "options": {
       "latestPage": "latest-release-novel",
       "searchPage": "search",

@@ -40,5 +40,6 @@ export default plugin;
     lang: source.options?.lang || 'English',
     filename: source.sourceName.replace(/[^\w]/g, ''),
     pluginScript,
+    broken: (source.broken ?? source.options?.broken) === true,
   };
 };
