@@ -3,6 +3,17 @@ name: Format Check
 on:
   pull_request:
     branches: [master]
+    paths:
+      - 'src/**/*.ts'
+      - 'src/**/*.tsx'
+      - 'src/**/*.js'
+      - 'src/**/*.css'
+      - 'plugins/**/*.ts'
+      - '!plugins/*/*\[*\]*.ts'
+      - 'scripts/**/*.js'
+      - '.prettierrc*'
+      - '.prettierignore'
+      - '.github/workflows/prettier.yml'
 
 permissions:
   contents: read
@@ -15,13 +26,14 @@ jobs:
   format-check:
     name: Check Code Formatting
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 2
 
       - name: Setup Node.js
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
@@ -29,20 +41,16 @@ jobs:
           node-version: '24'
 
       - name: Check Code Formatting
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          if ! git diff --quiet "${BASE_SHA}...HEAD" -- 'src/' '.prettierrc*' '.prettierignore'; then
+          if ! git diff --quiet HEAD^1 HEAD -- 'src/' '.prettierrc*' '.prettierignore'; then
             npx --yes prettier@3.2.5 --check "./src/**/*.{ts,tsx,js,css}"
           fi
 
       - name: Check Changed Plugin & Script Formatting
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           tmp_list="$(mktemp)"
           trap 'rm -f "${tmp_list}"' EXIT
-          git diff -z --name-only --diff-filter=ACMR "${BASE_SHA}...HEAD" -- \
+          git diff -z --name-only --diff-filter=ACMR HEAD^1 HEAD -- \
             'plugins/**/*.ts' \
             ':!plugins/*/*\[*\]*.ts' \
             ':(glob)scripts/**/*.js' > "${tmp_list}"

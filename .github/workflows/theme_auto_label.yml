@@ -13,8 +13,9 @@ concurrency:
 jobs:
   auto-label:
     name: Auto Label Theme
-    if: contains(github.event.issue.labels.*.name, 'plugin request')
+    if: github.event.label.name == 'plugin request'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       issues: write
     env:

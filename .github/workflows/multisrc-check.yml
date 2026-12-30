@@ -21,6 +21,7 @@ jobs:
   multisrc-check:
     name: Multisrc Check
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout Repository

@@ -28,6 +28,7 @@ jobs:
   plugin-error-tests:
     name: Plugin Error Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout Repository
@@ -42,7 +43,7 @@ jobs:
           cache: 'npm'
 
       - name: Install Dependencies
-        run: npm ci --ignore-scripts
+        run: npm ci --ignore-scripts --prefer-offline
 
       - name: Run Plugin Error Tests
         run: npm run test:plugin-error
