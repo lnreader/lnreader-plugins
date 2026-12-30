@@ -9,9 +9,12 @@ on:
       - 'public/**'
       - 'scripts/publish-plugins.sh'
       - '.github/workflows/publish-plugins.yml'
+  # The daily upstream sync pushes with GITHUB_TOKEN, which cannot start a
+  # push run, so it starts this one by hand.
+  workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}
@@ -25,7 +28,7 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          token: ${{ secrets.REPO_SCOPED_TOKEN }}
+          token: ${{ secrets.REPO_SCOPED_TOKEN || github.token }}
 
       - name: Setup Node.js
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
@@ -45,7 +48,8 @@ jobs:
         run: npm run publish:plugins 2>> $GITHUB_STEP_SUMMARY
         shell: bash
 
-      - name: Publish Plugins (Fork - All Branches)
+      # This fork's app reads only master, and its old branches would not build.
+      - name: Publish Plugins (Fork - master)
         if: github.repository != 'LNReader/lnreader-plugins'
-        run: npm run publish:plugins -- --all-branches
+        run: npm run publish:plugins
         shell: bash

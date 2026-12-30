@@ -1087,7 +1087,7 @@ class WTRLAB implements Plugin.PluginBase {
     let chapterContent: string | string[] | { error: string } = content.body;
     const chapterGlossary: ChapterContent['glossary_data'] | undefined =
       content.glossary_data;
-    const dictionary = chapterGlossary?.terms?.map(t => t[0]) || [];
+    const dictionary = (chapterGlossary?.terms || []).map(termText);
 
     let chapterTitle: string | undefined =
       parsedJson?.chapter?.title || content.title;
@@ -2379,12 +2379,6 @@ type ApiChapter = {
   updated_at: string;
 };
 
-// type GlossaryTerm = {
-//   index: number;
-//   english: string;
-//   chinese: string;
-//   symbol: string;
-// };
 type ChapterData = {
   data: ChapterContent;
 };
@@ -2400,8 +2394,28 @@ type ChapterContent = {
   body: string | string[];
   images?: string[];
   glossary_data?: {
-    terms: string[][];
+    terms: GlossaryTerm[];
   };
+};
+
+/**
+ * [English, Chinese, ...counts]. The English is a string, or a list of
+ * choices whose first is the one shown, and a choice may itself list
+ * spellings as "Gojo Satoru / Satoru Gojo".
+ */
+type GlossaryTerm = [string | string[] | null, string?, ...unknown[]];
+
+/**
+ * The English a glossary term is shown as, else its Chinese, else '' (the
+ * marker then stays in the text).
+ */
+const termText = (term: GlossaryTerm | null | undefined): string => {
+  if (!Array.isArray(term)) return '';
+  const first = Array.isArray(term[0]) ? term[0][0] : term[0];
+  if (typeof first === 'string' && first.trim()) {
+    return first.split(' / ')[0].trim();
+  }
+  return typeof term[1] === 'string' ? term[1] : '';
 };
 
 type SerieData = {
