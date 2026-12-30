@@ -18,6 +18,7 @@ const CHAPTER_WEBVIEW_HINT =
 const PLUGIN_CLOUDFLARE = 'Cloudflare is blocking requests. Try again later.';
 const PLUGIN_CAPTCHA = 'Captcha error, please open in webview';
 const PLUGIN_EMPTY = 'No readable content was found.';
+const PLUGIN_INVALID = 'Invalid response from source.';
 
 const NORMAL_CHAPTER = `<!doctype html><html><head><title>Chapter 1</title></head>
 <body>
@@ -354,5 +355,77 @@ describe('FuckNovelpia refused and limited pages', () => {
     answers = [{ status: 429 }, { body: NORMAL_CHAPTER }];
     assert.match(await plugin.parseChapter('chapter.php?ch=1'), /sect/);
     assert.equal(calls, 2);
+  });
+});
+
+// The site's answer to clients it takes for Nekori (for example an agent
+// that names Nekori), captured 2026-12-28 (scripts removed). It is sent
+// with status 200 for list and novel pages alike, built to parse as a
+// one-item list / one-chapter novel (issue #3069).
+const NEKORI_NOTICE_LIST = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><title>[NOTICE] Nekori Is Disabled — Use fucknovelpia.com or Official LNReader</title></head><body><div class="updates-list"><div class="item"><a href="/novel/nekori-disabled"><img src="https://img.kfcok.net/site-assets/fnp-fallback-cover.webp" alt="[NOTICE] Nekori Is Disabled — Use fucknovelpia.com or Official LNReader"></a><div class="copy"></div></div><div class="install-banner"></div></div><div class="grid"><div class="card-book"><a href="/novel/nekori-disabled"><img src="https://img.kfcok.net/site-assets/fnp-fallback-cover.webp" alt="[NOTICE] Nekori Is Disabled — Use fucknovelpia.com or Official LNReader"><span class="title">[NOTICE] Nekori Is Disabled — Use fucknovelpia.com or Official LNReader</span></a></div></div><div class="pagination"><a class="active">1</a></div></body></html>`;
+
+const NEKORI_NOTICE_NOVEL = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><title>[NOTICE] Nekori Is Disabled — Use fucknovelpia.com or Official LNReader</title><script type="application/ld+json">{"@context":"https://schema.org","@type":"Book","name":"[NOTICE] Nekori Is Disabled — Use fucknovelpia.com or Official LNReader","image":"https://img.kfcok.net/site-assets/fnp-fallback-cover.webp","description":"Nekori automated bulk scraping is blocked on FuckNovelpia. Official LNReader works normally, or visit https://fucknovelpia.com in your browser to read online and download official EPUBs.","author":{"name":"FuckNovelpia"},"genre":["Notice"]}</script></head><body><h1>[NOTICE] Nekori Is Disabled — Use fucknovelpia.com or Official LNReader</h1><span class="status-badge">Completed</span><p class="hero-summary">Nekori automated bulk scraping is blocked on FuckNovelpia. Official LNReader works normally, or open fucknovelpia.com in your browser for official EPUB downloads.</p><ul id="chapter-list"><li data-ch="1"><a href="/chapter.php?hash=0000000000000000000000000000000000000000&amp;ch=0001"><span class="chapter-item-main">Chapter 1 — Why Nekori Is Disabled &amp; How to Read</span></a></li></ul></body></html>`;
+
+const NEKORI_LIST_MESSAGE =
+  'Site says: "[NOTICE] Nekori Is Disabled — Use fucknovelpia.com or Official LNReader"';
+const NEKORI_NOVEL_MESSAGE =
+  'Site says: "Nekori automated bulk scraping is blocked on FuckNovelpia. Official LNReader works normally, or open fucknovelpia.com in your browser for official EPUB downloads."';
+
+describe('FuckNovelpia Nekori notice pages', () => {
+  let plugin;
+  let answers;
+  let originalFetch;
+
+  beforeEach(async () => {
+    originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => mockResponse(answers[0]);
+    plugin = await loadPlugin();
+    plugin.sleep = async () => undefined;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const rejectWith = async (run, message) => {
+    await assert.rejects(run, err => {
+      assert.equal(err.code, PLUGIN_INVALID);
+      assert.equal(err.status, 200);
+      assert.equal(err.message, message);
+      return true;
+    });
+  };
+
+  it('rejects a search answered with the notice instead of returning it as the only result', async () => {
+    answers = [{ body: NEKORI_NOTICE_LIST }];
+    await rejectWith(() => plugin.searchNovels('test', 1), NEKORI_LIST_MESSAGE);
+  });
+
+  it('rejects latest updates answered with the notice', async () => {
+    answers = [{ body: NEKORI_NOTICE_LIST }];
+    await rejectWith(
+      () =>
+        plugin.popularNovels(1, {
+          showLatestNovels: true,
+          filters: plugin.filters,
+        }),
+      NEKORI_LIST_MESSAGE,
+    );
+  });
+
+  it('rejects a novel answered with the notice instead of saving it as a novel', async () => {
+    answers = [{ body: NEKORI_NOTICE_NOVEL }];
+    await rejectWith(
+      () => plugin.parseNovel('novel/sample'),
+      NEKORI_NOVEL_MESSAGE,
+    );
+  });
+
+  it('rejects a chapter answered with the notice', async () => {
+    answers = [{ body: NEKORI_NOTICE_NOVEL }];
+    await rejectWith(
+      () => plugin.parseChapter('chapter.php?hash=abc&ch=0001'),
+      NEKORI_NOVEL_MESSAGE,
+    );
   });
 });
