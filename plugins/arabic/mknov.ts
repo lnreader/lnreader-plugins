@@ -834,7 +834,7 @@ function decodeChapter(content: string, cmap: Record<string, string>): string {
 class MKNOV implements Plugin.PluginBase {
   id = 'mknov';
   name = 'مملكه الروايات';
-  version = '1.0.0';
+  version = '1.0.1';
   icon = 'src/ar/mknov/icon.png';
   site = 'https://mknov.com';
 
@@ -1013,7 +1013,10 @@ class MKNOV implements Plugin.PluginBase {
 
     // Decode the font-cmap obfuscation, then drop any leftover noise.
     const cleaned = decodeChapter(content, cmap);
-    const readable = cleaned.replace(/[^؀-ۿݐ-ݿ\s،.;?!…0-9"'()\-–—:«»]/g, '');
+    const readable = cleaned.replace(
+      /[^؀-ۿݐ-ݿ\s،.;?!…0-9"'“”‘’()\[\]%\/\-–—:«»]/g,
+      '',
+);
 
     // Wrap paragraphs
     return readable
