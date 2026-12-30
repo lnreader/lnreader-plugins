@@ -211,7 +211,10 @@ class SkyNovels implements Plugin.PluginBase {
       inactive: NovelStatus.Inactive,
     };
 
-    let summary = item.synopsis || '';
+    let summary = this.formatMarkdown(item.synopsis || '')
+      .replace(htmlTag, '')
+      .replace(/&lt;/g, '<')
+      .replace(/\*/g, '');
     if (item.alternative_titles) {
       summary += `\n\nTítulos alternativos: ${item.alternative_titles}`;
     }
@@ -410,6 +413,10 @@ class SkyNovels implements Plugin.PluginBase {
         const src = id ? this.getImage(id) : url;
         return `<img src="${src}" alt="${alt.replace(/"/g, '&quot;')}">`;
       })
+      .replace(
+        /\[([^[\]\n]+)\]\((https?:\/\/[^)\s"]+)\)/g,
+        '<a href="$2">$1</a>',
+      )
       .replace(htmlTag, keep)
       .replace(/</g, '&lt;')
       .replace(/\\+([*#[\]])/g, (_, char) => keep(char))
