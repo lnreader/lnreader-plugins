@@ -12,6 +12,9 @@ import {
   CheckResponseOptions,
 } from '@libs/pluginError';
 
+const htmlTag =
+  /<!--[\s\S]*?-->|<\/?(?:a|b|blockquote|br|code|del|div|em|h[1-6]|hr|i|img|li|mark|ol|p|pre|s|small|span|strike|strong|sub|sup|table|tbody|td|tfoot|th|thead|tr|u|ul)(?:\s+[\w:-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>/gi;
+
 class SkyNovels implements Plugin.PluginBase {
   id = 'skynovels';
   name = 'SkyNovels';
@@ -113,8 +116,6 @@ class SkyNovels implements Plugin.PluginBase {
     },
   } satisfies Filters;
 
-  resolveUrl = (path: string) => this.site + path;
-
   async request(
     path: string,
     init?: FetchInit,
@@ -147,7 +148,7 @@ class SkyNovels implements Plugin.PluginBase {
     return this.parseJson<T>(await this.request(path, init, options));
   }
 
-  getCover(image?: string | null): string | undefined {
+  getImage(image?: string | null): string | undefined {
     if (!image) return undefined;
     const imageId = image.replace(/\.\w+$/, '');
     return `${this.apiSite}media/a/${imageId}/w900.webp`;
@@ -165,7 +166,7 @@ class SkyNovels implements Plugin.PluginBase {
 
     return body.items.map(novel => ({
       name: novel.title,
-      cover: this.getCover(novel.image),
+      cover: this.getImage(novel.image),
       path: `novelas/${novel.id}/${novel.slug}/`,
     }));
   }
@@ -228,7 +229,7 @@ class SkyNovels implements Plugin.PluginBase {
     return {
       path: novelPath,
       name: item.title,
-      cover: this.getCover(item.image),
+      cover: this.getImage(item.image),
       author: item.writer || undefined,
       summary,
       genres: item.genres?.map(genre => genre.name).join(','),
@@ -316,7 +317,6 @@ class SkyNovels implements Plugin.PluginBase {
       `chapters/${chapterId}`,
       {
         headers: {
-          'Cache-Control': 'no-cache',
           'X-Sky-Content': 'a256gcm.1',
           'X-Sky-Read-Session': session.id,
         },
@@ -382,42 +382,41 @@ class SkyNovels implements Plugin.PluginBase {
         : paragraphs
             .join('\n')
             .split(/\n+/)
-            .map(line => `<p>${this.escapeText(line)}</p>`)
+            .map(line => `<p>${line}</p>`)
             .join('\n');
 
     if (chapter.title) {
-      text = `<h1>${this.escapeHtml(chapter.title)}</h1>\n${text}`;
+      text = `<h1>${chapter.title}</h1>\n${text}`;
     }
 
     if (chapter.author_note) {
-      text += `<hr><p>${this.escapeText(chapter.author_note).replace(/\n/g, '<br>')}</p>`;
+      text += `<hr><p>${chapter.author_note.replace(/\n/g, '<br>')}</p>`;
     }
 
     return this.formatMarkdown(text);
   }
 
-  escapeHtml(text: string): string {
-    return text
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
-  }
-
-  escapeText(text: string): string {
-    return text.replace(
-      /<(?!\/?(?:a|b|blockquote|br|code|del|div|em|h[1-6]|hr|i|img|li|mark|ol|p|pre|s|small|span|strike|strong|sub|sup|table|tbody|td|tfoot|th|thead|tr|u|ul)(?=[\s/>]))/gi,
-      '&lt;',
-    );
-  }
-
   formatMarkdown(html: string): string {
-    const tags: string[] = [];
+    const kept: string[] = [];
+    const keep = (value: string) => `\uE000${kept.push(value) - 1}\uE000`;
     return html
-      .replace(/<[^>]*>/g, tag => `\uE000${tags.push(tag) - 1}\uE000`)
-      .replace(/\*\*\*([^*\n]+)\*\*\*/g, '<strong><em>$1</em></strong>')
-      .replace(/\*\*\s*([^*\n]+?)\s*\*\*/g, '<strong>$1</strong>')
-      .replace(/\*([^\s*](?:[^*\n]*[^\s*])?)\*/g, '<em>$1</em>')
-      .replace(/\uE000(\d+)\uE000/g, (_, index) => tags[Number(index)]);
+      .replace(/<p\b[^>]*>\s*(?:(?:\\+\*\s*)+|(?:\*\s*){3,})<\/p>/gi, '<hr>')
+      .replace(
+        /<p\b[^>]*>\s*(#{1,6})\s+([\s\S]*?)<\/p>/gi,
+        (_, marks, title) => `<h${marks.length}>${title}</h${marks.length}>`,
+      )
+      .replace(/!\[([^\]]*)\]\(([^)\s"]+)\)/g, (_, alt, url) => {
+        const id = url.match(/^\/v1\/media\/a\/([^/]+)\/?$/)?.[1];
+        const src = id ? this.getImage(id) : url;
+        return `<img src="${src}" alt="${alt.replace(/"/g, '&quot;')}">`;
+      })
+      .replace(htmlTag, keep)
+      .replace(/</g, '&lt;')
+      .replace(/\\+([*#[\]])/g, (_, char) => keep(char))
+      .replace(/\*\*\*\s*([^*\n]+?)\s*\*\*\*/g, '<strong><em>$1</em></strong>')
+      .replace(/\*\*\s*((?:[^*\n]|\*(?!\*))+?)\s*\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[^\w*])\*(?!\s)([^*\n]*[^\s*])\*(?!\w)/g, '$1<em>$2</em>')
+      .replace(/\uE000(\d+)\uE000/g, (_, index) => kept[Number(index)]);
   }
 
   async searchNovels(
