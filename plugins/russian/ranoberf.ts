@@ -13,7 +13,7 @@ class RNRF implements Plugin.PluginBase {
   name = 'РанобэРФ';
   // ранобе.рф; the old ранобэ.рф domain no longer resolves
   site = 'https://xn--80acm4afj.xn--p1ai';
-  version = '1.0.3';
+  version = '1.0.4';
   icon = 'src/ru/ranoberf/icon.png';
 
   async popularNovels(
@@ -108,7 +108,7 @@ class RNRF implements Plugin.PluginBase {
   }
 
   async searchNovels(searchTerm: string): Promise<Plugin.NovelItem[]> {
-    const url = `${this.site}/v3/books?filter[or][0][title][like]=${searchTerm}&filter[or][1][titleEn][like]=${searchTerm}&filter[or][2][fullTitle][like]=${searchTerm}&filter[status][]=active&filter[status][]=abandoned&filter[status][]=completed&expand=verticalImage`;
+    const url = `${this.site}/v3/books?filter[or][0][title][like]=${encodeURIComponent(searchTerm)}&filter[or][1][titleEn][like]=${encodeURIComponent(searchTerm)}&filter[or][2][fullTitle][like]=${encodeURIComponent(searchTerm)}&filter[status][]=active&filter[status][]=abandoned&filter[status][]=completed&expand=verticalImage`;
     const { items }: { items: Item[] } = await fetchApi(url).then(res =>
       res.json(),
     );

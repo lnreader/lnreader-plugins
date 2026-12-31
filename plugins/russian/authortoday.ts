@@ -10,7 +10,7 @@ class AuthorToday implements Plugin.PluginBase {
   name = 'Автор Тудей';
   icon = 'src/ru/authortoday/icon.png';
   site = 'https://author.today';
-  version = '1.2.4';
+  version = '1.2.5';
 
   private userAgent =
     'Mozilla/5.0 (Android 15; Mobile; rv:138.0) Gecko/138.0 Firefox/138.0';
@@ -273,7 +273,11 @@ class AuthorToday implements Plugin.PluginBase {
     pageNo: number | undefined = 1,
   ): Promise<Plugin.NovelItem[]> {
     const url =
-      this.site + '/search?category=works&q=' + searchTerm + '&page=' + pageNo;
+      this.site +
+      '/search?category=works&q=' +
+      encodeURIComponent(searchTerm) +
+      '&page=' +
+      pageNo;
 
     return this.parseNovels(url);
   }

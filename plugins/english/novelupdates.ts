@@ -15,7 +15,7 @@ const GROUP_LOOKUP_TIME_LIMIT_MS = 30000;
 class NovelUpdates implements Plugin.PluginBase {
   id = 'novelupdates';
   name = 'Novel Updates';
-  version = '0.9.13';
+  version = '0.9.14';
   icon = 'src/en/novelupdates/icon.png';
   customCSS = 'src/en/novelupdates/customCSS.css';
   site = 'https://www.novelupdates.com/';
@@ -1560,9 +1560,9 @@ class NovelUpdates implements Plugin.PluginBase {
       (a, b) => (a.length > b.length ? a : b),
       '',
     );
-    searchTerm = longestSearchTerm.replace(/[‘’]/g, "'").replace(/\s+/g, '+');
+    searchTerm = longestSearchTerm.replace(/[‘’]/g, "'").replace(/\s+/g, ' ');
 
-    const url = `${this.site}series-finder/?sf=1&sh=${searchTerm}&sort=srank&order=asc&pg=${page}`;
+    const url = `${this.site}series-finder/?sf=1&sh=${encodeURIComponent(searchTerm).replace(/%20/g, '+')}&sort=srank&order=asc&pg=${page}`;
     const response = await fetchApi(url);
     const body = await response.text();
     this.assertNotBlocked(response, body, 'on the novel list');

@@ -9,7 +9,7 @@ class Jaomix implements Plugin.PagePlugin {
   id = 'jaomix.ru';
   name = 'Jaomix';
   site = 'https://jaomix.ru';
-  version = '1.0.3';
+  version = '1.0.4';
   icon = 'src/ru/jaomix/icon.png';
 
   async popularNovels(
@@ -162,7 +162,7 @@ class Jaomix implements Plugin.PagePlugin {
     const url =
       this.site +
       '/?searchrn=' +
-      searchTerm +
+      encodeURIComponent(searchTerm) +
       '&but=Поиск по названию&sortby=upd&gpage=' +
       pageNo;
     const body = await fetchApi(url).then(res => res.text());

@@ -12,7 +12,7 @@ class Bookriver implements Plugin.PluginBase {
   name = 'Bookriver';
   site = 'https://bookriver.ru';
   apiSite = 'https://api.bookriver.ru/api/v1/';
-  version = '1.0.1';
+  version = '1.0.2';
   icon = 'src/ru/bookriver/icon.png';
 
   async popularNovels(
@@ -120,7 +120,7 @@ class Bookriver implements Plugin.PluginBase {
     const url =
       this.apiSite +
       'search/autocomplete?keyword=' +
-      searchTerm +
+      encodeURIComponent(searchTerm) +
       '&page=' +
       pageNo +
       '&perPage=10';

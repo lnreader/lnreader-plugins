@@ -6,7 +6,7 @@ import { Filters, FilterTypes } from '@libs/filterInputs';
 class RewayatClub implements Plugin.PagePlugin {
   id = 'rewayatclub';
   name = 'Rewayat Club';
-  version = '1.0.4';
+  version = '1.0.5';
   icon = 'src/ar/rewayatclub/icon.png';
   site = 'https://rewayat.club/';
 
@@ -159,7 +159,7 @@ class RewayatClub implements Plugin.PagePlugin {
     searchTerm: string,
     page: number,
   ): Promise<Plugin.NovelItem[]> {
-    const searchUrl = `https://api.rewayat.club/api/novels/?type=0&ordering=-num_chapters&page=${page}&search=${searchTerm}`;
+    const searchUrl = `https://api.rewayat.club/api/novels/?type=0&ordering=-num_chapters&page=${page}&search=${encodeURIComponent(searchTerm)}`;
 
     const result = await fetchApi(searchUrl).then(r => r.json());
     return this.parseNovels(result);

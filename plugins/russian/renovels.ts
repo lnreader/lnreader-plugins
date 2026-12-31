@@ -12,7 +12,7 @@ class ReN implements Plugin.PluginBase {
   name = 'Renovels';
   icon = 'src/ru/renovels/icon.png';
   site = 'https://renovels.org';
-  version = '1.0.5';
+  version = '1.0.6';
 
   async popularNovels(
     pageNo: number,
@@ -136,7 +136,7 @@ class ReN implements Plugin.PluginBase {
     searchTerm: string,
     pageNo: number | undefined = 1,
   ): Promise<Plugin.NovelItem[]> {
-    const url = `${this.site}/api/v2/search/?query=${searchTerm}&count=100&field=titles&page=${pageNo}`;
+    const url = `${this.site}/api/v2/search/?query=${encodeURIComponent(searchTerm)}&count=100&field=titles&page=${pageNo}`;
     const { results }: { results: responseNovels[] } = await fetchApi(url).then(
       res => res.json(),
     );
