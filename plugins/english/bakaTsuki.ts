@@ -3,6 +3,13 @@ import { fetchApi } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { Filters, FilterTypes } from '@libs/filterInputs';
 import { NovelStatus } from '@libs/novelStatus';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+  type PluginErrorCode,
+} from '@libs/pluginError';
 
 type MWPage = {
   title: string;
@@ -30,7 +37,7 @@ type MWResponse = {
 class BakaTsuki implements Plugin.PluginBase {
   id = 'bakatsuki';
   name = 'Baka-Tsuki';
-  version = '1.1.1';
+  version = '1.1.2';
   icon = 'src/en/bakatsuki/icon.png';
   site = 'https://www.baka-tsuki.org/project/';
 
@@ -160,23 +167,42 @@ class BakaTsuki implements Plugin.PluginBase {
   /* API plumbing                                                        */
   /* ------------------------------------------------------------------ */
 
-  private async query(params: Record<string, string>): Promise<MWResponse> {
+  private async query(
+    params: Record<string, string>,
+    notFoundCode: PluginErrorCode = PluginError.NotFound,
+  ): Promise<MWResponse> {
     const search = new URLSearchParams({
       format: 'json',
       formatversion: '2',
       ...params,
     });
 
-    const response = await fetchApi(`${this.apiUrl}?${search.toString()}`);
-    if (!response.ok) {
-      throw new Error(
-        `Baka-Tsuki returned ${response.status} ${response.statusText}`,
-      );
-    }
+    const url = `${this.apiUrl}?${search.toString()}`;
+    const response = checkResponse(await fetchApi(url));
 
-    const json = (await response.json()) as MWResponse;
+    const body = await response.text();
+    assertNoChallenge(body, url);
+    let json: MWResponse | null = null;
+    try {
+      json = JSON.parse(body) as MWResponse | null;
+    } catch {
+      // Not JSON: the same error as JSON without an object.
+    }
+    if (!json || typeof json !== 'object') {
+      throw createPluginError(PluginError.InvalidResponse, { url });
+    }
     if (json.error) {
-      throw new Error(`Baka-Tsuki API error: ${json.error.info}`);
+      const { code, info } = json.error;
+      if (code === 'missingtitle') {
+        throw createPluginError(notFoundCode, { status: 404, url });
+      }
+      if (code === 'ratelimited') {
+        throw createPluginError(PluginError.RateLimited, { status: 429, url });
+      }
+      throw createPluginError(PluginError.InvalidResponse, {
+        message: `Baka-Tsuki API error: ${info}`,
+        url,
+      });
     }
     return json;
   }
@@ -832,17 +858,22 @@ class BakaTsuki implements Plugin.PluginBase {
 
   async parseChapter(chapterPath: string): Promise<string> {
     // A deleted or renamed page is an API error, not an empty body.
-    const json = await this.query({
-      action: 'parse',
-      page: this.toTitle(chapterPath),
-      prop: 'text',
-      disableeditsection: '1',
-      disabletoc: '1',
-      redirects: '1',
-    }).catch(() => ({}) as MWResponse);
+    const json = await this.query(
+      {
+        action: 'parse',
+        page: this.toTitle(chapterPath),
+        prop: 'text',
+        disableeditsection: '1',
+        disabletoc: '1',
+        redirects: '1',
+      },
+      PluginError.ChapterNotFound,
+    );
 
-    const html = json.parse?.text;
-    if (!html) return '<p>This chapter is not available on Baka-Tsuki.</p>';
+    const html = json.parse?.text ?? '';
+    if (typeof html !== 'string') {
+      throw createPluginError(PluginError.InvalidResponse);
+    }
 
     const $ = parseHTML(html);
 
@@ -880,8 +911,10 @@ class BakaTsuki implements Plugin.PluginBase {
       anchor.attr('href', absolute(anchor.attr('href') ?? ''));
     });
 
-    const content = $.html().trim();
-    return content || '<p>This chapter appears to be empty.</p>';
+    if (!$('body').text().trim() && !$('img').length) {
+      throw createPluginError(PluginError.EmptyContent);
+    }
+    return $.html().trim();
   }
 
   resolveUrl = (path: string) =>

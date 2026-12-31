@@ -3,6 +3,12 @@ import { fetchApi } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { FilterTypes, Filters } from '@libs/filterInputs';
 import { NovelStatus } from '@libs/novelStatus';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 // const novelStatus = require('@/types/constants');
 // const isUrlAbsolute = require('@/lib/utils');
 // const parseDate = require('@libs/parseDate');
@@ -13,7 +19,7 @@ class Syosetu implements Plugin.PluginBase {
   icon = 'src/jp/syosetu/icon.png';
   site = 'https://yomou.syosetu.com/';
   novelPrefix = 'https://ncode.syosetu.com';
-  version = '1.1.5';
+  version = '1.1.6';
   headers = {
     'User-Agent':
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -207,7 +213,9 @@ class Syosetu implements Plugin.PluginBase {
     const result = await fetchApi(this.novelPrefix + chapterPath, {
       headers: this.headers,
     });
+    checkResponse(result);
     const body = await result.text();
+    assertNoChallenge(body, this.novelPrefix + chapterPath);
 
     const cheerioQuery = loadCheerio(body);
 
@@ -215,13 +223,18 @@ class Syosetu implements Plugin.PluginBase {
     const chapterTitle = cheerioQuery('.p-novel__title').html() || '';
 
     // Get the chapter content
-    const chapterContent =
-      cheerioQuery(
-        '.p-novel__body .p-novel__text:not([class*="p-novel__text--"])',
-      ).html() || '';
+    const content = cheerioQuery(
+      '.p-novel__body .p-novel__text:not([class*="p-novel__text--"])',
+    ).first();
+    content.find('script, style').remove();
+    if (!content.text().trim() && !content.find('img').length) {
+      throw createPluginError(PluginError.EmptyContent, {
+        url: this.novelPrefix + chapterPath,
+      });
+    }
 
     // Combine title and content with proper HTML structure
-    return `<h1>${chapterTitle}</h1>${chapterContent}`;
+    return `<h1>${chapterTitle}</h1>${content.html()}`;
   }
   async searchNovels(
     searchTerm: string,
@@ -232,7 +245,8 @@ class Syosetu implements Plugin.PluginBase {
     // returns list of novels from given page
     const getNovelsFromPage = async (pagenumber: number) => {
       // load page
-      const url = this.searchUrl(pagenumber) + `&word=${searchTerm}`;
+      const url =
+        this.searchUrl(pagenumber) + `&word=${encodeURIComponent(searchTerm)}`;
       const result = await fetchApi(url, { headers: this.headers });
       const body = await result.text();
       // Cheerio it!

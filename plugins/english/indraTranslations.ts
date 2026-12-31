@@ -4,6 +4,12 @@ import { Filters, FilterTypes } from '@libs/filterInputs';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
 import { storage } from '@libs/storage';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 
 type IndraChapter = {
   num?: number | string;
@@ -17,7 +23,7 @@ class IndraTranslations implements Plugin.PluginBase {
   id = 'indratranslations';
   name = 'Indra Translations';
   site = 'https://indratranslations.com';
-  version = '1.4.0';
+  version = '1.4.1';
   icon = 'src/en/indratranslations/icon.png';
 
   pluginSettings = {
@@ -40,8 +46,10 @@ class IndraTranslations implements Plugin.PluginBase {
   };
 
   private async fetchHtml(url: string): Promise<string> {
-    const res = await fetchApi(url, { headers: this.headers });
-    return await res.text();
+    const res = checkResponse(await fetchApi(url, { headers: this.headers }));
+    const html = await res.text();
+    assertNoChallenge(html, url);
+    return html;
   }
 
   private absolute(url?: string): string | undefined {
@@ -251,10 +259,6 @@ class IndraTranslations implements Plugin.PluginBase {
       ? $('#chapter-content-text').first()
       : $('.chapter-content').first();
 
-    if (!content.length) {
-      return `\nUnable to load chapter content.\n\n`;
-    }
-
     // Anti-scraping decoys that the site only hides with CSS.
     content
       .find(
@@ -266,6 +270,10 @@ class IndraTranslations implements Plugin.PluginBase {
     // Paragraphs are shuffled in the markup and put back in place with the
     // CSS `order` property; restore their reading order from `data-order`.
     const flow = content.find('.td-reading-flow').first();
+    const story = flow.length ? flow.children() : content;
+    if (!story.text().trim() && !story.is('img') && !story.find('img').length) {
+      throw createPluginError(PluginError.EmptyContent, { url });
+    }
     if (flow.length) {
       const paragraphs = flow
         .children()

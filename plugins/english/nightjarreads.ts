@@ -1,6 +1,12 @@
-import { fetchText } from '@libs/fetch';
+import { fetchApi, fetchText } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 
 type NovelCard = {
   slug: string;
@@ -433,7 +439,7 @@ class NightjarReads implements Plugin.PluginBase {
   name = 'Nightjar Reads';
   icon = 'src/en/nightjarreads/icon.png';
   site = 'https://nightjarreads.com';
-  version = '1.0.1';
+  version = '1.0.2';
 
   async popularNovels(pageNo: number): Promise<Plugin.NovelItem[]> {
     if (pageNo > 1) return [];
@@ -477,14 +483,11 @@ class NightjarReads implements Plugin.PluginBase {
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
-    const html = await fetchText(this.site + chapterPath);
+    const url = this.site + chapterPath;
+    const html = await checkResponse(await fetchApi(url)).text();
+    assertNoChallenge(html, url);
     const content = parseChapterPage(extractFlightText(html));
-    if (content === null) {
-      return (
-        '<p><strong>Could not load this chapter.</strong></p>' +
-        '<p>It may be locked or temporarily unavailable on Nightjar Reads.</p>'
-      );
-    }
+    if (content === null) throw createPluginError(PluginError.EmptyContent);
     return content;
   }
 

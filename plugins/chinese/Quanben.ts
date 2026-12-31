@@ -2,6 +2,12 @@ import { Plugin } from '@/types/plugin';
 import { FilterTypes, Filters } from '@libs/filterInputs';
 import { fetchApi } from '@libs/fetch';
 import { NovelStatus } from '@libs/novelStatus';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 import { load as parseHTML } from 'cheerio';
 
 const parseUrl = (url?: string): URL | undefined => {
@@ -46,7 +52,7 @@ class QuanbenPlugin implements Plugin.PluginBase {
   id = 'quanben';
   name = 'Quanben';
   site = 'https://www.quanben.io/';
-  version = '1.1.2';
+  version = '1.1.3';
   icon = 'src/cn/quanben/icon.png';
 
   // filters
@@ -217,17 +223,17 @@ class QuanbenPlugin implements Plugin.PluginBase {
       throw new Error(`[Quanben] Invalid chapter path: "${chapterPath}"`);
 
     const url = `${this.site}n/${chapterPath}`;
-    const res = await fetchApi(url);
-    if (!res.ok) throw new Error(`[Quanben] Failed to fetch chapter: ${url}`);
+    const res = checkResponse(await fetchApi(url));
+    const html = await res.text();
+    assertNoChallenge(html, url);
 
-    return this.extractChapterContent(await res.text());
+    return this.extractChapterContent(html);
   }
 
   // Helper function to extract and clean chapter content from HTML body
   private extractChapterContent(body: string): string {
     const $ = parseHTML(body);
     const $content = $('#contentbody, #content, .content').first();
-    if (!$content.length) return 'Error: Chapter content not found.';
 
     $content
       .find(
@@ -235,10 +241,10 @@ class QuanbenPlugin implements Plugin.PluginBase {
       )
       .remove();
 
-    return (
-      ($content.html() || '').replace(/[\t ]+/g, ' ').trim() ||
-      'Error: Chapter content empty.'
-    );
+    if (!$content.text().trim() && !$content.find('img').length) {
+      throw createPluginError(PluginError.EmptyContent);
+    }
+    return ($content.html() || '').replace(/[\t ]+/g, ' ').trim();
   }
 
   // add search

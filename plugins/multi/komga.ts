@@ -4,6 +4,7 @@ import { NovelStatus } from '@libs/novelStatus';
 import { Plugin } from '@/types/plugin';
 import { load as parseHTML } from 'cheerio';
 import { storage } from '@libs/storage';
+import { checkResponse } from '@libs/pluginError';
 
 type Author = {
   name: string;
@@ -45,7 +46,7 @@ class KomgaPlugin implements Plugin.PluginBase {
   id = 'komga';
   name = 'Komga';
   icon = 'src/multi/komga/icon.png';
-  version = '1.0.2';
+  version = '1.0.3';
 
   site = storage.get('url') as string;
   email = storage.get('email');
@@ -59,7 +60,11 @@ class KomgaPlugin implements Plugin.PluginBase {
         'Authorization': `Basic ${this.btoa(this.email + ':' + this.password)}`,
       },
       Referer: this.site,
-    }).then(res => res.text());
+    }).then(res =>
+      checkResponse(res, {
+        message: `Komga answered with HTTP ${res.status}. Check the server and the plugin settings.`,
+      }).text(),
+    );
   }
 
   btoa(input = '') {
@@ -262,7 +267,7 @@ class KomgaPlugin implements Plugin.PluginBase {
     searchTerm: string,
     pageNo: number,
   ): Promise<Plugin.NovelItem[]> {
-    const url = `${this.site}api/v1/series?search=${searchTerm}&page=${pageNo - 1}`;
+    const url = `${this.site}api/v1/series?search=${encodeURIComponent(searchTerm)}&page=${pageNo - 1}`;
 
     return await this.getSeries(url);
   }

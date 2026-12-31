@@ -1,6 +1,13 @@
+import { load } from 'cheerio';
 import { fetchApi } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 
 type PortableSpan = {
   _type: 'span';
@@ -71,7 +78,7 @@ class AnimeAnyway implements Plugin.PluginBase {
   name = 'Anime Anyway';
   icon = 'src/en/animeanyway/icon.png';
   site = 'https://animeanyway.com/';
-  version = '1.0.1';
+  version = '1.0.2';
 
   /**
    * The site's own volume titles ("Year 3 Vol. 4") don't name the franchise,
@@ -93,8 +100,9 @@ class AnimeAnyway implements Plugin.PluginBase {
 
   /** Extracts the Next.js page data every server-rendered page embeds. */
   private async fetchPageData<T>(path: string): Promise<T | undefined> {
-    const response = await fetchApi(`${this.site}${path}`);
+    const response = checkResponse(await fetchApi(`${this.site}${path}`));
     const html = await response.text();
+    assertNoChallenge(html, response.url);
     const match = html.match(
       /<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/,
     );
@@ -173,8 +181,11 @@ class AnimeAnyway implements Plugin.PluginBase {
         catalogue.map(async entry => {
           if (entry.releaseDate) return;
 
+          // The date only sets the order, so the list stays without it.
           const vol = this.getVolume(
-            await this.fetchPageData<VolumePageProps>(entry.path),
+            await this.fetchPageData<VolumePageProps>(entry.path).catch(
+              () => undefined,
+            ),
           );
           entry.releaseDate = vol?.releaseDate ?? '';
         }),
@@ -315,12 +326,14 @@ class AnimeAnyway implements Plugin.PluginBase {
 
   async parseChapter(chapterPath: string): Promise<string> {
     const data = await this.fetchPageData<ChapterPageProps>(chapterPath);
-    const content = data?.chapter?.content;
-    if (!content)
-      return '<p>This chapter is not available on Anime Anyway.</p>';
-
-    const html = this.renderPortableText(content);
-    return html || '<p>This chapter appears to be empty.</p>';
+    const html = this.renderPortableText(data?.chapter?.content);
+    // Dividers alone are not a chapter.
+    const $ = load(html);
+    $('script, style').remove();
+    if (!$.root().text().trim() && !$('img').length) {
+      throw createPluginError(PluginError.EmptyContent);
+    }
+    return html;
   }
 
   resolveUrl = (path: string) => `${this.site}${path}`;

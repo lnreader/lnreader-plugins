@@ -4,6 +4,12 @@ import { load as parseHTML } from 'cheerio';
 import { HTMLParser2Util, Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
 import { FilterTypes, Filters } from '@libs/filterInputs';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 
 enum ParseNovelAction {
   Unknown = 'Unknown',
@@ -20,7 +26,7 @@ class HakoPlugin implements Plugin.PluginBase {
   name = 'Hako';
   icon = 'src/vi/hakolightnovel/icon.png';
   site = 'https://ln.hako.vn';
-  version = '1.2.1';
+  version = '1.2.2';
   parseNovels(url: string) {
     return fetchApi(url)
       .then(res => res.text())
@@ -427,8 +433,9 @@ class HakoPlugin implements Plugin.PluginBase {
   }
   parseChapter(chapterPath: string): Promise<string> {
     return fetchApi(this.site + chapterPath)
-      .then(res => res.text())
+      .then(res => checkResponse(res).text())
       .then(html => {
+        assertNoChallenge(html, this.site + chapterPath);
         const $ = parseHTML(html);
         const protectedEl = $('#chapter-c-protected');
         if (protectedEl.length) {
@@ -467,7 +474,12 @@ class HakoPlugin implements Plugin.PluginBase {
 
         $('a[href^="/truyen/"]').has('img[src*="chapter-banners"]').remove();
 
-        return $('#chapter-content').html() || 'Không tìm thấy nội dung';
+        const content = $('#chapter-content');
+        content.find('script, style').remove();
+        if (!content.text().trim() && !content.find('img').length) {
+          throw createPluginError(PluginError.EmptyContent);
+        }
+        return content.html() || '';
       });
   }
   searchNovels(
@@ -475,7 +487,11 @@ class HakoPlugin implements Plugin.PluginBase {
     pageNo: number,
   ): Promise<Plugin.NovelItem[]> {
     const url =
-      this.site + '/tim-kiem?keywords=' + searchTerm + '&page=' + pageNo;
+      this.site +
+      '/tim-kiem?keywords=' +
+      encodeURIComponent(searchTerm) +
+      '&page=' +
+      pageNo;
     return this.parseNovels(url);
   }
   imageRequestInit: Plugin.ImageRequestInit = {
