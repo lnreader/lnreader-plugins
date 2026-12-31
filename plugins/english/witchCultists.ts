@@ -14,11 +14,9 @@ const cover =
   'https://gospel.witchcult.cc/books/rezero-fan-translation-omnibus/Images/cover.webp';
 const normalized = (value: string): string =>
   value.toLowerCase().replace(/[^a-z0-9]/g, '');
-const supportsSearch = (value: string): boolean => {
+const matchesSearch = (item: Plugin.NovelItem, value: string): boolean => {
   const term = normalized(value);
-  return (
-    term.includes('rezero') || term.includes('exif') || term.includes('bluray')
-  );
+  return term.length > 0 && normalized(item.name).includes(term);
 };
 const isAllowedChapterPath = (value: string): boolean => {
   try {
@@ -87,8 +85,10 @@ class WitchCultistsPlugin implements Plugin.PluginBase {
     searchTerm: string,
     pageNo: number,
   ): Promise<Plugin.NovelItem[]> {
-    if (pageNo > 1 || !supportsSearch(searchTerm)) return [];
-    return this.readMainSeries(await this.getHtml('/arcs'));
+    if (pageNo > 1 || !normalized(searchTerm)) return [];
+    return this.readMainSeries(await this.getHtml('/arcs')).filter(item =>
+      matchesSearch(item, searchTerm),
+    );
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
