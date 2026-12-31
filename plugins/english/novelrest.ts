@@ -1,7 +1,14 @@
 import { fetchApi } from '@libs/fetch';
+import { load as parseHTML } from 'cheerio';
 import { Plugin } from '@/types/plugin';
 import { Filters, FilterTypes } from '@libs/filterInputs';
 import { NovelStatus } from '@libs/novelStatus';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 
 /**
  * NovelRest LNReader Plugin
@@ -21,7 +28,7 @@ class NovelRestPlugin implements Plugin.PluginBase {
   icon = 'src/en/novelrest/icon.png';
   site = 'https://novelrest.vercel.app';
   apiBase = 'https://novelrest.vercel.app/api/lnreader';
-  version = '1.0.1';
+  version = '1.0.2';
 
   filters: Filters = {
     status: {
@@ -166,26 +173,31 @@ class NovelRestPlugin implements Plugin.PluginBase {
    * Parse chapter content
    */
   async parseChapter(chapterPath: string): Promise<string> {
+    // chapterPath format: "slug/chapterNumber"
+    const parts = chapterPath.split('/');
+    const chapterNumber = parts.pop();
+    const slug = parts.join('/');
+
+    const url = `${this.apiBase}/novels/${slug}/chapters/${chapterNumber}`;
+    const response = checkResponse(await fetchApi(url));
+    const body = await response.text();
+    assertNoChallenge(body, url);
+    let content: unknown;
     try {
-      // chapterPath format: "slug/chapterNumber"
-      const parts = chapterPath.split('/');
-      const chapterNumber = parts.pop();
-      const slug = parts.join('/');
-
-      const response = await fetchApi(
-        `${this.apiBase}/novels/${slug}/chapters/${chapterNumber}`,
-      );
-      const data = await response.json();
-
-      if (data && data.contentHtml) {
-        return data.contentHtml;
-      }
-
-      return '<p>Chapter content could not be loaded.</p>';
-    } catch (error) {
-      console.error('NovelRest: Error parsing chapter:', error);
-      return '<p>Error loading chapter content.</p>';
+      content = JSON.parse(body)?.contentHtml ?? '';
+    } catch {
+      // Not JSON, so `content` is not a string.
     }
+    if (typeof content !== 'string') {
+      throw createPluginError(PluginError.InvalidResponse, { url });
+    }
+
+    const $ = parseHTML(content);
+    $('script, style').remove();
+    if (!$('body').text().trim() && !$('img').length) {
+      throw createPluginError(PluginError.EmptyContent, { url });
+    }
+    return content;
   }
 
   /**

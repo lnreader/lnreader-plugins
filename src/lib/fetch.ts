@@ -57,7 +57,8 @@ const makeInit = async (init?: FetchInit) => {
     'Accept': '*/*',
     'Accept-Language': '*',
     'Sec-Fetch-Mode': 'cors',
-    'Accept-Encoding': 'gzip, deflate',
+    // As a browser sends it: quanben.io answers `gzip, deflate` with an empty page.
+    'Accept-Encoding': 'gzip, deflate, br',
     ...(typeof window === 'undefined'
       ? {
           'User-Agent':

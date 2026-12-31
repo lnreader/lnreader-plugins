@@ -2,12 +2,18 @@ import { Plugin } from '@/types/plugin';
 import { fetchApi } from '@libs/fetch';
 import { CheerioAPI, load as parseHTML } from 'cheerio';
 import { NovelStatus } from '@libs/novelStatus';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 
 class FaqWikiUs implements Plugin.PluginBase {
   id = 'FWK.US';
   name = 'Faq Wiki';
   site = 'https://faqwiki.xyz';
-  version = '4.0.0';
+  version = '4.0.1';
   icon = 'src/en/faqwikius/icon.png';
 
   parseNovels(loadedCheerio: CheerioAPI, searchTerm?: string) {
@@ -142,15 +148,27 @@ class FaqWikiUs implements Plugin.PluginBase {
 
   async parseChapter(chapterPath: string): Promise<string> {
     const body = await fetchApi(this.site + chapterPath).then(res =>
-      res.text(),
+      checkResponse(res).text(),
     );
+    assertNoChallenge(body, this.site + chapterPath);
     const loadedCheerio = parseHTML(body);
-    const removal = ['.entry-content span', '.entry-content div', 'script'];
+    const removal = [
+      '.entry-content span',
+      '.entry-content div',
+      'script',
+      'style',
+    ];
     removal.map(e => {
       loadedCheerio(e).remove();
     });
 
-    const chapterText = loadedCheerio('.entry-content').html()!;
+    const content = loadedCheerio('.entry-content').first();
+    if (!content.text().trim() && !content.find('img').length) {
+      throw createPluginError(PluginError.EmptyContent, {
+        url: this.site + chapterPath,
+      });
+    }
+    const chapterText = content.html()!;
     // const chapterParagraphs = loadedCheerio('.entry-content p');
 
     // let chapterContent; // Save this code in case needed

@@ -3,11 +3,17 @@ import { fetchApi } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import dayjs from 'dayjs';
 import { Filters, FilterTypes } from '@libs/filterInputs';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 
 class TsundokuPlugin implements Plugin.PluginBase {
   id = 'tsundoku';
   name = 'Tsundoku Traduções';
-  version = '1.0.3';
+  version = '1.0.4';
   icon = 'src/pt-br/tsundoku/icon.png';
   site = 'https://tsundoku.com.br';
 
@@ -159,8 +165,12 @@ class TsundokuPlugin implements Plugin.PluginBase {
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
-    const body = await fetchApi(this.site + chapterPath).then(r => r.text());
+    const body = await fetchApi(this.site + chapterPath).then(r =>
+      checkResponse(r).text(),
+    );
+    assertNoChallenge(body, this.site + chapterPath);
     const loadedCheerio = parseHTML(body);
+    loadedCheerio('script, style').remove();
 
     const chapterTitle = loadedCheerio('.headpost .entry-title').text();
     const novelTitle = loadedCheerio('.headpost a').text();
@@ -173,7 +183,7 @@ class TsundokuPlugin implements Plugin.PluginBase {
       '#readerarea .collapseomatic_content',
     ).html();
     if (spoilerContent) {
-      return `<h1>${title}</h1>\n${spoilerContent}`;
+      return this.withTitle(title, spoilerContent, chapterPath);
     }
 
     const $readerarea = loadedCheerio('#readerarea');
@@ -194,14 +204,23 @@ class TsundokuPlugin implements Plugin.PluginBase {
       }
     });
 
-    const chapterText = $readerarea.html() || '';
-    const parts = chapterText.split(/<hr ?\/?>/);
+    const parts = ($readerarea.html() || '').split(/<hr ?\/?>/);
     const lastPart = parts[parts.length - 1];
     if (parts.length > 1 && lastPart.includes('https://discord')) {
       parts.pop();
     }
 
-    return `<h1>${title}</h1>\n${parts.join('<hr />')}`;
+    return this.withTitle(title, parts.join('<hr />'), chapterPath);
+  }
+
+  private withTitle(title: string, chapterText: string, chapterPath: string) {
+    const $ = parseHTML(chapterText);
+    if (!$('body').text().trim() && !$('img').length) {
+      throw createPluginError(PluginError.EmptyContent, {
+        url: this.site + chapterPath,
+      });
+    }
+    return `<h1>${title}</h1>\n${chapterText}`;
   }
 
   filters = {

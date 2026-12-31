@@ -1,8 +1,14 @@
-import { fetchText } from '@libs/fetch';
+import { fetchApi, fetchText } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
 import { Filters, FilterTypes } from '@libs/filterInputs';
 import { storage } from '@libs/storage';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 
 const API = 'https://api.wetriedtls.com';
 
@@ -529,7 +535,7 @@ class WeTriedTLS implements Plugin.PluginBase {
   name = 'We Tried TLS';
   icon = 'src/en/wetriedtls/icon.png';
   site = SITE;
-  version = '1.1.0';
+  version = '1.1.1';
 
   pluginSettings = {
     hideLocked: {
@@ -670,10 +676,10 @@ class WeTriedTLS implements Plugin.PluginBase {
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
-    const result = parseChapterContent(
-      await fetchText(SITE + '/series/' + chapterPath),
-      this.chapterTitles[chapterPath],
-    );
+    const url = SITE + '/series/' + chapterPath;
+    const html = await checkResponse(await fetchApi(url)).text();
+    assertNoChallenge(html, url);
+    const result = parseChapterContent(html, this.chapterTitles[chapterPath]);
     if (result.status === 'ok') return result.html;
     if (result.status === 'premium') {
       return (
@@ -688,10 +694,7 @@ class WeTriedTLS implements Plugin.PluginBase {
         '<p>It may have been removed or moved. Refresh the novel to update the chapter list.</p>'
       );
     }
-    return (
-      '<p><strong>Could not load this chapter.</strong></p>' +
-      '<p>It may be temporarily unavailable on We Tried TLS.</p>'
-    );
+    throw createPluginError(PluginError.EmptyContent);
   }
 
   async searchNovels(

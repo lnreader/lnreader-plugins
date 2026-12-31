@@ -2,6 +2,12 @@ import { fetchApi } from '@libs/fetch';
 import { Filters } from '@libs/filterInputs';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 import { load as parseHTML } from 'cheerio';
 import dayjs from 'dayjs';
 
@@ -31,7 +37,7 @@ export class ReadwnPlugin implements Plugin.PluginBase {
     this.icon = `multisrc/readwn/${metadata.id.toLowerCase()}/icon.png`;
     this.site = metadata.sourceSite;
     const versionIncrements = metadata.options?.versionIncrements || 0;
-    this.version = `1.0.${3 + versionIncrements}`;
+    this.version = `1.0.${4 + versionIncrements}`;
     this.filters = metadata.filters;
   }
 
@@ -192,12 +198,19 @@ export class ReadwnPlugin implements Plugin.PluginBase {
 
   async parseChapter(chapterPath: string): Promise<string> {
     const body = await fetchApi(this.site + chapterPath).then((res: Response) =>
-      res.text(),
+      checkResponse(res).text(),
     );
+    assertNoChallenge(body, this.site + chapterPath);
     const loadedCheerio = parseHTML(body);
 
-    const chapterText = loadedCheerio('.chapter-content').html() || '';
-    return chapterText;
+    const content = loadedCheerio('.chapter-content').first();
+    content.find('script, style').remove();
+    if (!content.text().trim() && !content.find('img').length) {
+      throw createPluginError(PluginError.EmptyContent, {
+        url: this.site + chapterPath,
+      });
+    }
+    return content.html() || '';
   }
 
   async searchNovels(searchTerm: string): Promise<Plugin.NovelItem[]> {

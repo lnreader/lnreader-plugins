@@ -1,6 +1,12 @@
 import { fetchApi } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 import { Element } from 'domhandler';
 import * as cheerio from 'cheerio';
 
@@ -9,7 +15,7 @@ class NovaPlugin implements Plugin.PluginBase {
   name = 'NOVA';
   icon = 'src/es/nova/icon.png';
   site = 'https://novelasligeras.net';
-  version = '1.1.1';
+  version = '1.1.2';
 
   // Regex para parsear títulos de capítulos
   private readonly CHAPTER_REGEX = /(Parte \d+) . (.+?): (.+)/;
@@ -252,7 +258,8 @@ class NovaPlugin implements Plugin.PluginBase {
   // Método para obtener contenido del capítulo
   async parseChapter(chapterPath: string): Promise<string> {
     const url = `${this.site}${chapterPath}`;
-    const body = await fetchApi(url).then(res => res.text());
+    const body = await fetchApi(url).then(res => checkResponse(res).text());
+    assertNoChallenge(body, url);
     const $ = cheerio.load(body);
 
     // Determinar el selector correcto basado en el contenido
@@ -282,6 +289,9 @@ class NovaPlugin implements Plugin.PluginBase {
     // Limpiar scripts, estilos y otros elementos innecesarios
     const $clean = cheerio.load(chapterContent);
     $clean('script, style, iframe, .ads, .advertisement').remove();
+    if (!$clean('body').text().trim() && !$clean('img').length) {
+      throw createPluginError(PluginError.EmptyContent, { url });
+    }
 
     return $clean.html() || chapterContent;
   }
