@@ -2,11 +2,17 @@ import { CheerioAPI, load as parseHTML } from 'cheerio';
 import { fetchApi } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { Filters, FilterTypes } from '@libs/filterInputs';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 
 class Sunovels implements Plugin.PagePlugin {
   id = 'sunovels';
   name = 'Sunovels';
-  version = '1.0.2';
+  version = '1.0.3';
   icon = 'src/ar/sunovels/icon.png';
   site = 'https://sunovels.com/';
 
@@ -191,31 +197,27 @@ class Sunovels implements Plugin.PagePlugin {
     };
   }
   async parseChapter(chapterUrl: string): Promise<string> {
-    const result = await fetchApi(new URL(chapterUrl, this.site).toString());
-    const body = await result.text();
-    const loadedCheerio = parseHTML(body);
-    let chapterText = '';
-    loadedCheerio('div.chapter-content').each((idx, ele) => {
-      loadedCheerio(ele)
-        .find('p')
-        .not('.d-none')
-        .each((idx, textEle) => {
-          chapterText +=
-            loadedCheerio(textEle)
-              .map((_, pEle) => loadedCheerio(pEle).text().trim())
-              .get()
-              .join(' ') + ' ';
-        });
-    });
-    chapterText = chapterText.trim();
-    return chapterText;
+    const url = new URL(chapterUrl, this.site).toString();
+    const body = await checkResponse(await fetchApi(url)).text();
+    assertNoChallenge(body, url);
+    const $ = parseHTML(body);
+    const content = $('div.chapter-content');
+    // Hidden paragraphs have the name of the site between random letters.
+    content.find('.d-none, script, style').remove();
+    if (!content.text().trim() && !content.find('img').length) {
+      throw createPluginError(PluginError.EmptyContent, { url });
+    }
+    return content
+      .toArray()
+      .map(el => $(el).html())
+      .join('');
   }
 
   async searchNovels(
     searchTerm: string,
     page: number,
   ): Promise<Plugin.NovelItem[]> {
-    const searchUrl = `${this.site}search?page=${page}&title=${searchTerm}`;
+    const searchUrl = `${this.site}search?page=${page}&title=${encodeURIComponent(searchTerm)}`;
 
     const result = await fetchApi(searchUrl);
     const body = await result.text();
