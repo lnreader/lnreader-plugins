@@ -2,6 +2,12 @@ import { load as parseHTML } from 'cheerio';
 import { fetchApi } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 
 const makeAbsolute = (
   relativeUrl: string | undefined,
@@ -28,7 +34,7 @@ class Novel543Plugin implements Plugin.PluginBase {
   id = 'novel543';
   name = 'Novel543';
   site = 'https://www.novel543.com/';
-  version = '1.0.1';
+  version = '1.0.2';
   icon = 'src/cn/novel543/icon.png';
 
   imageRequestInit = {
@@ -40,10 +46,7 @@ class Novel543Plugin implements Plugin.PluginBase {
   async popularNovels(pageNo: number): Promise<Plugin.NovelItem[]> {
     if (pageNo > 1) return [];
 
-    const result = await fetchApi(this.site);
-    if (!result.ok) return [];
-
-    const $ = parseHTML(await result.text());
+    const $ = await this.openPage(this.site);
     const novels: Plugin.NovelItem[] = [];
     const processedPaths = new Set<string>();
 
@@ -90,13 +93,18 @@ class Novel543Plugin implements Plugin.PluginBase {
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
+    const { novel, chapterListPath } = await this.readNovelPage(novelPath);
+    if (chapterListPath) {
+      novel.chapters = await this.parseChapterList(chapterListPath);
+    }
+    return novel;
+  }
+
+  private async readNovelPage(novelPath: string) {
     const novelUrl = makeAbsolute(novelPath, this.site);
     if (!novelUrl) throw new Error('Invalid novel URL');
 
-    const result = await fetchApi(novelUrl);
-    if (!result.ok) throw new Error('Failed to fetch novel');
-
-    const $ = parseHTML(await result.text());
+    const $ = await this.openPage(novelUrl);
     const $infoSection = $('section#detail div.media-content.info');
     const $modSection = $('section#detail div.mod');
 
@@ -126,11 +134,7 @@ class Novel543Plugin implements Plugin.PluginBase {
         .attr('href') ||
       $infoSection.find('a.button.is-info[href$="/dir"]').attr('href');
 
-    if (chapterListPath) {
-      novel.chapters = await this.parseChapterList(chapterListPath);
-    }
-
-    return novel;
+    return { novel, chapterListPath };
   }
 
   async parseChapterList(
@@ -139,10 +143,7 @@ class Novel543Plugin implements Plugin.PluginBase {
     const chapterListUrl = makeAbsolute(chapterListPath, this.site);
     if (!chapterListUrl) return [];
 
-    const result = await fetchApi(chapterListUrl);
-    if (!result.ok) return [];
-
-    const $ = parseHTML(await result.text());
+    const $ = await this.openPage(chapterListUrl);
     const chapters: Plugin.ChapterItem[] = [];
 
     $('div.chaplist ul.all li a').each((index, el) => {
@@ -175,16 +176,53 @@ class Novel543Plugin implements Plugin.PluginBase {
     const chapterUrl = makeAbsolute(chapterPath, this.site);
     if (!chapterUrl) throw new Error('Invalid chapter URL');
 
-    const result = await fetchApi(chapterUrl);
-    if (!result.ok) throw new Error('Failed to fetch chapter');
+    // A long chapter has more pages: <chapter>_2.html, <chapter>_3.html, ...
+    // The page links the next one, and its heading ends with "(1/2)". But the
+    // title of a short chapter can end with "(1/3)" too. The site then sends
+    // the same page again for <chapter>_2.html.
+    const { origin, pathname } = new URL(chapterUrl);
+    let chapterText = '';
+    let pageUrl = chapterUrl;
+    let pageCount = 1;
+    let isLinked = true;
+    for (let page = 1; ; page++) {
+      const { text, links, index, count } = await this.readChapterPage(pageUrl);
+      if (page > 1 && index !== page && (index || !isLinked)) {
+        if (!isLinked && text === chapterText) return chapterText;
+        throw this.missingPage(page, pageUrl);
+      }
+      chapterText += text;
+      if (index === page) pageCount = Math.max(pageCount, count);
 
-    const $ = parseHTML(await result.text());
+      const nextPath = pathname.replace(/(\.html)?$/, `_${page + 1}.html`);
+      const next = links.find(link => link.pathname === nextPath);
+      if (!next && page >= pageCount) return chapterText;
+      if (!next && page > 1) throw this.missingPage(page + 1, pageUrl);
+      isLinked = Boolean(next);
+      pageUrl = origin + (next ? next.pathname + next.search : nextPath);
+    }
+  }
+
+  private missingPage(page: number, url: string) {
+    return createPluginError(PluginError.InvalidResponse, {
+      message: `The site did not send page ${page} of this chapter.`,
+      url,
+    });
+  }
+
+  private async openPage(url: string) {
+    const html = await checkResponse(await fetchApi(url)).text();
+    assertNoChallenge(html, url);
+    return parseHTML(html);
+  }
+
+  private async readChapterPage(pageUrl: string) {
+    const $ = await this.openPage(pageUrl);
     const $content = $('div.content.py-5');
-    if (!$content.length) return 'Error: Could not find chapter content';
 
     $content
       .find(
-        'script, style, ins, iframe, [class*="ads"], [id*="ads"], [class*="google"], [id*="google"], [class*="recommend"], div[align="center"], p:contains("推薦本書"), a[href*="javascript:"]',
+        'script, style, ins, iframe, [data-ad], .gadBlock, .adBlock, [class*="ads"], [id*="ads"], [class*="google"], [id*="google"], [class*="recommend"], div[align="center"], p:contains("推薦本書"), a[href*="javascript:"], a[href*="govip"], div:has(> a[href*="govip"])',
       )
       .remove();
 
@@ -196,16 +234,11 @@ class Novel543Plugin implements Plugin.PluginBase {
         pText.includes('手機版閱讀網址') ||
         pText.includes('novel543') ||
         pText.includes('稷下書院') ||
-        pText.includes('最快更新') ||
-        pText.includes('最新章節') ||
         pText.includes('章節報錯') ||
-        pText.match(/app|APP|下載|客户端|关注微信|公众号/i) ||
-        pText.length === 0 ||
-        ($p
-          .html()
-          ?.replace(/&nbsp;/g, '')
-          .trim() === '' &&
-          $p.find('img').length === 0) ||
+        // An advertisement word is story text unless the line names a site.
+        (/最快更新|最新章節|\bapp\b|下載|客户端|关注微信|公众号/i.test(pText) &&
+          /本站|網址|网址|域名|https?:\/\/|www\./i.test(pText)) ||
+        (pText.length === 0 && $p.find('img').length === 0) ||
         pText.includes('溫馨提示')
       ) {
         $p.remove();
@@ -219,19 +252,44 @@ class Novel543Plugin implements Plugin.PluginBase {
       })
       .remove();
 
-    let chapterText = $content.html();
-    if (!chapterText) return 'Error: Chapter content was empty';
+    // One paragraph for each block of the page. A line break of the HTML
+    // source is only a space, so another character marks the blocks. U+FFFC
+    // holds the place of a picture.
+    const mark = '\u2029';
+    const images: string[] = [];
+    $content.find('img').each((_i, el) => {
+      images.push($.html(el));
+      $(el).replaceWith(`${mark}\uFFFC${mark}`);
+    });
+    $content.prepend(mark).find('p, div, br').before(mark).after(mark);
+    const text = $content
+      .text()
+      .split(mark)
+      .map(line => line.replace(/[\t\r\n ]+/g, ' '))
+      .filter(line => line.trim())
+      .map(line =>
+        line === '\uFFFC'
+          ? `<p>${images.shift()}</p>`
+          : `<p>${line.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</p>`,
+      )
+      .join('');
+    if (!text) {
+      throw createPluginError(PluginError.EmptyContent, { url: pageUrl });
+    }
 
-    chapterText = chapterText
-      .replace(/<\s*p[^>]*>/gi, '\n\n')
-      .replace(/<\s*br[^>]*>/gi, '\n');
-
-    chapterText = parseHTML(`<div>${chapterText}</div>`).text();
-
-    return chapterText
-      .replace(/[\t ]+/g, ' ')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
+    const links: URL[] = [];
+    $('.foot-nav a[href]').each((_, el) => {
+      try {
+        links.push(new URL($(el).attr('href') || '', pageUrl));
+      } catch {
+        // Not an address of a page.
+      }
+    });
+    const [, index, count] =
+      $('h1')
+        .text()
+        .match(/\((\d+)\/(\d+)\)\s*$/) || [];
+    return { text, links, index: +index || 0, count: +count || 1 };
   }
 
   async searchNovels(
@@ -243,7 +301,7 @@ class Novel543Plugin implements Plugin.PluginBase {
     if (/^\d+$/.test(searchTerm)) {
       try {
         const novelPath = `/${searchTerm}/`;
-        const novel = await this.parseNovel(novelPath);
+        const { novel } = await this.readNovelPage(novelPath);
         return [
           {
             name: novel.name,
