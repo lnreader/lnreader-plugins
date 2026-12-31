@@ -2,26 +2,43 @@ import { fetchApi } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { load as parseHTML } from 'cheerio';
 import { Filters } from '@libs/filterInputs';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 
 class ReinoWuxia implements Plugin.PluginBase {
   id = 'reinowuxia';
   name = 'ReinoWuxia';
   icon = 'src/es/reinowuxia/icon.png';
   filters?: Filters | undefined;
-  version = '1.0.1';
-  site = 'http://www.reinowuxia.com/';
+  version = '1.0.2';
+  site = 'https://reinowuxia.blogspot.com/';
   getNovelName(y: string | undefined) {
     return y?.replace(/-/g, ' ').replace(/(?:^|\s)\S/g, a => a.toUpperCase());
   }
-  async popularNovels(): Promise<Plugin.NovelItem[]> {
-    const url = this.site + 'p/todas-las-novelas.html';
 
-    const result = await fetchApi(url, {
-      method: 'GET',
-    });
-    const body = await result.text();
+  /** The path of a link: the pages still use the blog's old domain. */
+  private toPath(href: string | undefined) {
+    return href?.replace(
+      /^https?:\/\/(?:www\.reinowuxia\.com|reinowuxia\.blogspot\.com)\//,
+      '',
+    );
+  }
 
-    const loadedCheerio = parseHTML(body);
+  private async page(path: string) {
+    const url = this.site + this.toPath(path);
+    const html = await checkResponse(await fetchApi(url)).text();
+    assertNoChallenge(html, url);
+    return parseHTML(html);
+  }
+
+  async popularNovels(pageNo: number): Promise<Plugin.NovelItem[]> {
+    // One page has all novels, and the app asks for more until a page is empty.
+    if (pageNo > 1) return [];
+    const loadedCheerio = await this.page('p/todas-las-novelas.html');
 
     const novels: Plugin.NovelItem[] = [];
 
@@ -36,14 +53,14 @@ class ReinoWuxia implements Plugin.PluginBase {
         novelName = this.getNovelName(novelName);
         const novelCover = loadedCheerio(ele).find('img').attr('src');
 
-        const novelUrl = loadedCheerio(ele).attr('href');
+        const novelPath = this.toPath(loadedCheerio(ele).attr('href'));
 
-        if (!novelName || !novelUrl) return;
+        if (!novelName || !novelPath) return;
 
         const novel = {
           name: novelName,
           cover: novelCover,
-          path: novelUrl.replace(this.site, ''),
+          path: novelPath,
         };
 
         novels.push(novel);
@@ -52,12 +69,7 @@ class ReinoWuxia implements Plugin.PluginBase {
     return novels;
   }
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
-    const url = this.site + novelPath;
-
-    const result = await fetchApi(url);
-    const body = await result.text();
-
-    const loadedCheerio = parseHTML(body);
+    const loadedCheerio = await this.page(novelPath);
 
     const novel: Plugin.SourceNovel = {
       path: novelPath,
@@ -76,14 +88,17 @@ class ReinoWuxia implements Plugin.PluginBase {
         const text = loadedCheerio(detail).text();
 
         if (detailName.includes('Autor')) {
-          novel.author = text.replace('Autor:', '');
+          novel.author = text.replace('Autor:', '').trim();
         }
 
         if (detailName.includes('Estatus')) {
           novel.status = text.replace('Estatus: ', '');
         }
         if (detailName.includes('Géneros:')) {
-          novel.genres = text.replace('Géneros: ', '').replace(/,\s/g, ',');
+          novel.genres = text
+            .replace('Géneros: ', '')
+            .replace(/,\s/g, ',')
+            .trim();
         }
       }
     });
@@ -107,33 +122,21 @@ class ReinoWuxia implements Plugin.PluginBase {
                 .replace('Sinopsis', '')
                 .trim();
       }
+    });
 
-      if (detailName.includes('Lista de Capítulos')) {
-        loadedCheerio(rootEle)
-          .find('a')
-          .each((idx, ele) => {
-            const chapterName = loadedCheerio(ele).text();
-            const chapterPath = loadedCheerio(ele)
-              .attr('href')
-              ?.replace(this.site, '');
-            const releaseDate = null;
+    // The library knows the chapters of an old entry by their whole address.
+    const prefix = /^https?:/.test(novelPath)
+      ? 'https://www.reinowuxia.com/'
+      : '';
+    // Every post has a dated address; the other links are images and menus.
+    loadedCheerio('.post-body a').each((idx, ele) => {
+      const name = loadedCheerio(ele).text().trim();
+      const post = this.toPath(loadedCheerio(ele).attr('href'));
+      if (!name || !post || !/^\d{4}\/\d{2}\//.test(post)) return;
+      const path = prefix + post;
+      if (novelChapters.some(chapter => chapter.path === path)) return;
 
-            if (
-              chapterName &&
-              chapterPath &&
-              chapterPath !== '/' &&
-              !novelChapters.some(chap => chap.name === chapterName)
-            ) {
-              const chapter = {
-                name: chapterName,
-                releaseTime: releaseDate,
-                path: chapterPath,
-              };
-
-              novelChapters.push(chapter);
-            }
-          });
-      }
+      novelChapters.push({ name, path });
     });
 
     novel.chapters = novelChapters;
@@ -141,50 +144,35 @@ class ReinoWuxia implements Plugin.PluginBase {
     return novel;
   }
   async parseChapter(chapterPath: string): Promise<string> {
-    const url = this.site + chapterPath;
+    const loadedCheerio = await this.page(chapterPath);
 
-    const result = await fetchApi(url);
-    const body = await result.text();
-
-    const loadedCheerio = parseHTML(body);
-
-    const chapterText = loadedCheerio('.post-body.entry-content').html() || '';
-
-    return chapterText;
+    const content = loadedCheerio('.post-body.entry-content');
+    content.find('script, style').remove();
+    if (!content.text().trim() && !content.find('img').length) {
+      throw createPluginError(PluginError.EmptyContent);
+    }
+    return content.html() || '';
   }
-  async searchNovels(searchTerm: string): Promise<Plugin.NovelItem[]> {
-    const url = `${this.site}search?q=${searchTerm}`;
-
-    const result = await fetchApi(url);
-    const body = await result.text();
-
-    const loadedCheerio = parseHTML(body);
+  async searchNovels(
+    searchTerm: string,
+    pageNo: number,
+  ): Promise<Plugin.NovelItem[]> {
+    if (pageNo > 1) return [];
+    const loadedCheerio = await this.page(
+      `search?q=${encodeURIComponent(searchTerm)}`,
+    );
 
     const novels: Plugin.NovelItem[] = [];
 
-    loadedCheerio('.date-outer').each((idx, ele) => {
-      let novelName = loadedCheerio(ele)
-        .find('a')
+    // The results are chapters: the address of a chapter names its novel.
+    loadedCheerio('.date-outer .post-title a').each((idx, ele) => {
+      const slug = loadedCheerio(ele)
         .attr('href')
-        ?.split('/')
-        .pop()
-        ?.replace(/-capitulo(.*?).html/, '');
+        ?.match(/([^/]+)-capitulo[^/]*\.html$/)?.[1];
+      const path = `p/${slug}.html`;
+      if (!slug || novels.some(novel => novel.path === path)) return;
 
-      const novelUrl = novelName + '.html/';
-
-      novelName = this.getNovelName(novelName);
-
-      const exists = novels.some(novel => novel.name === novelName);
-
-      if (!exists) {
-        if (!novelUrl || !novelName) return;
-        const novel = {
-          name: novelName,
-          path: novelUrl.replace(this.site, ''),
-        };
-
-        novels.push(novel);
-      }
+      novels.push({ name: this.getNovelName(slug) || slug, path });
     });
 
     return novels;
