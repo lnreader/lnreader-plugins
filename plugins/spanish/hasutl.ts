@@ -7,7 +7,7 @@ class HasulTL implements Plugin.PluginBase {
   name = 'Hasu Translations';
   icon = 'src/es/hasutl/icon.jpg';
   site = 'https://hasutl.wordpress.com/';
-  version = '1.0.0';
+  version = '1.0.1';
 
   async popularNovels(): Promise<Plugin.NovelItem[]> {
     const url = this.site + 'light-novels-activas/';
@@ -95,7 +95,7 @@ class HasulTL implements Plugin.PluginBase {
     return chapterText;
   }
   async searchNovels(searchTerm: string): Promise<Plugin.NovelItem[]> {
-    const url = `${this.site}?s=${searchTerm}&post_type=wp-manga`;
+    const url = `${this.site}?s=${encodeURIComponent(searchTerm)}&post_type=wp-manga`;
 
     const result = await fetchApi(url);
     const body = await result.text();

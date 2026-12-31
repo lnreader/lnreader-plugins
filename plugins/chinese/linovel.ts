@@ -9,7 +9,7 @@ class LinovelPlugin implements Plugin.PluginBase {
   name = 'linovel';
   icon = 'src/cn/linovel/icon.png';
   site = 'https://www.linovel.net';
-  version = '1.0.1';
+  version = '1.0.2';
   filters: Filters | undefined = undefined;
   imageRequestInit?: Plugin.ImageRequestInit | undefined = undefined;
 
@@ -141,7 +141,7 @@ class LinovelPlugin implements Plugin.PluginBase {
     // pageNo: number,
   ): Promise<Plugin.NovelItem[]> {
     const loadedCheerio = await this.fetchHTML(
-      this.site + '/search/?kw=' + searchTerm,
+      this.site + '/search/?kw=' + encodeURIComponent(searchTerm),
     );
 
     const novels: Plugin.NovelItem[] = [];

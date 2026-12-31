@@ -31,7 +31,7 @@ export class RanobesPlugin implements Plugin.PluginBase {
     this.name = metadata.sourceName;
     this.icon = 'multisrc/ranobes/ranobes/icon.png';
     this.site = metadata.sourceSite;
-    this.version = '2.0.5';
+    this.version = '2.0.6';
     this.options = metadata.options as RanobesOptions;
   }
 
@@ -649,7 +649,7 @@ export class RanobesPlugin implements Plugin.PluginBase {
         }).toString(),
       });
     } else {
-      const link = `${this.site}/search/${searchTerm}/page/${page}`;
+      const link = `${this.site}/search/${encodeURIComponent(searchTerm)}/page/${page}`;
       // the English site answers 404 when nothing is found
       result = await this.fetchPage(link, undefined, true);
     }

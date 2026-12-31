@@ -1,5 +1,5 @@
 import { fetchApi } from '@libs/fetch';
-import { Filters } from '@libs/filterInputs';
+import { FilterTypes, Filters } from '@libs/filterInputs';
 import { Plugin } from '@/types/plugin';
 import { Cheerio, CheerioAPI, load as parseHTML } from 'cheerio';
 import { AnyNode, Element } from 'domhandler';
@@ -57,7 +57,7 @@ export class MadaraPlugin implements Plugin.PluginBase {
     this.icon = `multisrc/madara/${metadata.id.toLowerCase()}/icon.png`;
     this.site = metadata.sourceSite;
     const versionIncrements = metadata.options?.versionIncrements || 0;
-    this.version = `2.5.${versionIncrements}`;
+    this.version = `2.5.${1 + versionIncrements}`;
     this.options = metadata.options;
     this.filters = metadata.filters;
 
@@ -261,6 +261,11 @@ export class MadaraPlugin implements Plugin.PluginBase {
       if (typeof filters[key].value === 'object')
         for (const value of filters[key].value as string[])
           url += `&${key}=${value}`;
+      else if (
+        filters[key].type === FilterTypes.TextInput &&
+        filters[key].value
+      )
+        url += `&${key}=${encodeURIComponent(filters[key].value)}`;
       else if (filters[key].value) url += `&${key}=${filters[key].value}`;
     }
     const loadedCheerio = await this.getCheerio(url, pageNo != 1);

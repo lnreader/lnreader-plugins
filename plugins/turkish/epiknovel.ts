@@ -7,7 +7,7 @@ class EpikNovel implements Plugin.PluginBase {
   name = 'EpikNovel';
   icon = 'src/tr/epiknovel/icon.png';
   site = 'https://www.epiknovel.com/';
-  version = '1.0.0';
+  version = '1.0.1';
   async popularNovels(pageNo: number): Promise<Plugin.NovelItem[]> {
     const url = this.site + 'seri-listesi?Sayfa=' + pageNo;
 
@@ -128,7 +128,12 @@ class EpikNovel implements Plugin.PluginBase {
     searchTerm: string,
     pageNo: number,
   ): Promise<Plugin.NovelItem[]> {
-    const url = this.site + 'seri-listesi?q=' + searchTerm + '&Sayfa=' + pageNo;
+    const url =
+      this.site +
+      'seri-listesi?q=' +
+      encodeURIComponent(searchTerm) +
+      '&Sayfa=' +
+      pageNo;
 
     const result = await fetchApi(url);
     const body = await result.text();
