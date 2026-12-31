@@ -1,7 +1,13 @@
-import { load as parseHTML } from 'cheerio';
-import { fetchApi } from '@libs/fetch';
+import { load as parseHTML, CheerioAPI } from 'cheerio';
+import { fetchApi, fetchViaWebview } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 
 const makeAbsolute = (
   relativeUrl: string | undefined,
@@ -28,7 +34,7 @@ class ixdzs8Plugin implements Plugin.PluginBase {
   id = 'ixdzs8';
   name = '爱下电子书';
   site = 'https://ixdzs8.com/';
-  version = '2.2.10';
+  version = '2.2.11';
   icon = 'src/cn/ixdzs8/favicon.png';
 
   imageRequestInit = {
@@ -39,10 +45,10 @@ class ixdzs8Plugin implements Plugin.PluginBase {
 
   async popularNovels(pageNo: number): Promise<Plugin.NovelItem[]> {
     const url = `${this.site}hot/?page=${pageNo}`;
-    const result = await fetchApi(url);
-    if (!result.ok) return [];
-
-    const $ = parseHTML(await result.text());
+    const response = await fetchApi(url);
+    // The site has no page after the last one of the list.
+    if (pageNo > 1 && response.status === 404) return [];
+    const $ = await this.openPage(response, url);
     const novels: Plugin.NovelItem[] = [];
     const processedPaths = new Set<string>();
 
@@ -78,10 +84,7 @@ class ixdzs8Plugin implements Plugin.PluginBase {
     const novelUrl = makeAbsolute(novelPath, this.site);
     if (!novelUrl) throw new Error('Invalid novel URL');
 
-    const result = await fetchApi(novelUrl);
-    if (!result.ok) throw new Error('Failed to fetch novel');
-
-    const $ = parseHTML(await result.text());
+    const $ = await this.openPage(await fetchApi(novelUrl), novelUrl);
     const $novel = $('div.novel');
     const $intro = $('p#intro.pintro');
     // Remove any child elements you don't want, e.g., the "read more" icon
@@ -182,33 +185,8 @@ class ixdzs8Plugin implements Plugin.PluginBase {
     const chapterUrl = makeAbsolute(chapterPath, this.site);
     if (!chapterUrl) throw new Error('Invalid chapter URL');
 
-    // --- 1st request ---
-    let result = await fetchApi(chapterUrl);
-    if (!result.ok) throw new Error(`Failed to fetch chapter at ${chapterUrl}`);
-
-    let html = await result.text();
-
-    // --- Check if we got challenge page ---
-    if (html.includes('正在進行安全驗證') || html.includes('challenge')) {
-      const tokenMatch = html.match(/let token\s*=\s*"([^"]+)"/);
-      if (tokenMatch) {
-        const challengeUrl =
-          chapterUrl + '?challenge=' + encodeURIComponent(tokenMatch[1]);
-
-        result = await fetchApi(challengeUrl);
-        if (!result.ok)
-          throw new Error(`Failed after challenge redirect: ${challengeUrl}`);
-        html = await result.text();
-      }
-    }
-
-    // --- Parse content ---
-    const $ = parseHTML(html);
+    const $ = await this.chapterPage(chapterUrl);
     const $content = $('article section');
-
-    if (!$content.length) {
-      return `Error: Could not find chapter content at ${chapterUrl}`;
-    }
 
     // Remove ads & junk
     $content
@@ -220,7 +198,7 @@ class ixdzs8Plugin implements Plugin.PluginBase {
     // Drop empty <p>
     $content.find('p').each((_i, el) => {
       const $p = $(el);
-      if (!$p.text().trim()) $p.remove();
+      if (!$p.text().trim() && !$p.find('img').length) $p.remove();
     });
 
     // Remove HTML comments
@@ -237,45 +215,106 @@ class ixdzs8Plugin implements Plugin.PluginBase {
       $el.replaceWith($el.html() || '');
     });
 
-    // Extract cleaned text
-    let chapterText = $content.html();
-    if (!chapterText) return 'Error: Chapter content was empty';
+    // One paragraph for each block of the page. A line break of the HTML
+    // source is only a space, so another character marks the blocks. U+FFFC
+    // holds the place of a picture.
+    const mark = '\u2029';
+    const images: string[] = [];
+    $content.find('img').each((_i, el) => {
+      images.push($.html(el));
+      $(el).replaceWith(`${mark}\uFFFC${mark}`);
+    });
+    $content.prepend(mark).find('p, div, br').before(mark).after(mark);
+    const chapterText = $content
+      .text()
+      .split(mark)
+      .map(line => line.replace(/[\t\r\n ]+/g, ' '))
+      .filter(line => line.trim())
+      .map(line =>
+        line === '\uFFFC'
+          ? `<p>${images.shift()}</p>`
+          : `<p>${line.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</p>`,
+      )
+      .join('');
+    if (!chapterText) {
+      throw createPluginError(PluginError.EmptyContent, { url: chapterUrl });
+    }
+    return chapterText;
+  }
 
-    chapterText = chapterText
-      .replace(/<\s*p[^>]*>/gi, '\n\n')
-      .replace(/<\s*br[^>]*>/gi, '\n');
+  /** The site sends its checks with HTTP 200, in place of a page. */
+  private async readPage(response: Response, url: string) {
+    const html = await checkResponse(response).text();
+    const $ = parseHTML(html);
+    if (this.isChapter($)) return { $, isCheck: false };
+    assertNoChallenge(html, url);
 
-    chapterText = parseHTML(`<div>${chapterText}</div>`).text();
+    // One check gives a token for the next request. The other one comes once
+    // a day: its script sets a cookie.
+    const token = html.match(/let token\s*=\s*"([^"]+)"/)?.[1];
+    const isCheck =
+      Boolean(token) ||
+      this.isTokenCheck($) ||
+      /document\.cookie\s*=\s*["']__cn_v=/.test(html);
+    return { $, isCheck, token };
+  }
 
-    return chapterText
-      .replace(/[\t ]+/g, ' ')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
+  private async openPage(response: Response, url: string) {
+    const { $, isCheck } = await this.readPage(response, url);
+    if (isCheck) {
+      throw createPluginError(PluginError.Captcha, { status: 403, url });
+    }
+    return $;
+  }
+
+  private isTokenCheck($: CheerioAPI) {
+    return $('title').text().trim().startsWith('正在進行安全驗證');
+  }
+
+  private isChapter($: CheerioAPI) {
+    return !this.isTokenCheck($) && $('article section').length > 0;
+  }
+
+  /** The page of a chapter, after the checks that the site puts before it. */
+  private async chapterPage(chapterUrl: string): Promise<CheerioAPI> {
+    let url = chapterUrl;
+    for (let request = 1; request <= 3; request++) {
+      const page = await this.readPage(await fetchApi(url), url);
+      if (!page.isCheck) return page.$;
+      if (!page.token) break;
+      url = `${chapterUrl}?challenge=${encodeURIComponent(page.token)}`;
+    }
+    return this.passSiteCheck(chapterUrl);
+  }
+
+  /**
+   * Opens the chapter in the app's hidden WebView, which runs the script of
+   * the check. The app keeps the cookie, so the next chapters need no WebView.
+   * An app without the hidden WebView asks the reader to open the page.
+   */
+  private async passSiteCheck(url: string): Promise<CheerioAPI> {
+    if (typeof fetchViaWebview === 'function') {
+      const page = await fetchViaWebview(url, {
+        // The title is there for a chapter with only pictures too.
+        waitForSelector: 'article h2, article section',
+        timeoutMs: 30000,
+      }).catch(() => undefined);
+      const $ = parseHTML(page?.html || '');
+      if (this.isChapter($)) return $;
+    }
+    throw createPluginError(PluginError.Captcha, { status: 403, url });
   }
 
   async searchNovels(
     searchTerm: string,
-    // pageNo: number,
+    pageNo: number,
   ): Promise<Plugin.NovelItem[]> {
-    const searchUrl = `${this.site}bsearch?q=${encodeURIComponent(searchTerm)}`;
-    let body = '';
-
-    try {
-      const result = await fetchApi(searchUrl);
-      if (!result.ok) {
-        throw new Error(
-          `Failed to fetch search results: HTTP ${result.status}`,
-        );
-      }
-      body = await result.text();
-    } catch (error) {
-      if (error instanceof Error) {
-        throw new Error(`Failed to fetch search results: ${error.message}`);
-      }
-      throw error;
-    }
-
-    const $ = parseHTML(body);
+    let searchUrl = `${this.site}bsearch?q=${encodeURIComponent(searchTerm)}`;
+    if (pageNo > 1) searchUrl += `&page=${pageNo}`;
+    const response = await fetchApi(searchUrl);
+    // The site answers 404 when it finds no novel, and after the last page.
+    if (response.status === 404) return [];
+    const $ = await this.openPage(response, searchUrl);
     const novels: Plugin.NovelItem[] = [];
 
     $('ul.u-list li.burl').each((_i, el) => {

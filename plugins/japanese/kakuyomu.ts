@@ -1,15 +1,29 @@
-import { fetchText } from '@libs/fetch';
+import { fetchApi, fetchText } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { Filters, FilterTypes } from '@libs/filterInputs';
 import { load as loadCheerio } from 'cheerio';
 import { NovelStatus } from '@libs/novelStatus';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
+
+const parseJson = (text: string) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+};
 
 class KakuyomuPlugin implements Plugin.PluginBase {
   id = 'kakuyomu';
   name = 'kakuyomu';
   icon = 'src/jp/kakuyomu/icon.png';
   site = 'https://kakuyomu.jp';
-  version = '1.0.1';
+  version = '1.0.2';
   filters = {
     genre: {
       type: FilterTypes.Picker,
@@ -49,6 +63,12 @@ class KakuyomuPlugin implements Plugin.PluginBase {
   //flag indicates whether access to LocalStorage, SesesionStorage is required.
   webStorageUtilized?: boolean;
 
+  private async readPage(response: Response, url: string) {
+    const html = await checkResponse(response).text();
+    assertNoChallenge(html, url);
+    return loadCheerio(html);
+  }
+
   async popularNovels(
     pageNo: number,
     { filters }: Plugin.PopularNovelsOptions<typeof this.filters>,
@@ -60,22 +80,32 @@ class KakuyomuPlugin implements Plugin.PluginBase {
     if (pageNo > 1) {
       url.searchParams.set('page', pageNo.toString());
     }
-    const html = await fetchText(url.toString());
-    const $ = loadCheerio(html);
-    const novels: Plugin.NovelItem[] = [];
-
-    $('.widget-media-genresWorkList-right > .widget-work').each((_, elem) => {
-      const anchor = $(elem).find('a.widget-workCard-titleLabel');
-      const path = anchor.attr('href');
-      if (!path) return;
-      const name = anchor.text();
-      novels.push({
-        name,
-        path,
+    const response = await fetchApi(url.toString());
+    // The site has no page after the last one of a ranking.
+    if (pageNo > 1 && response.status === 404) return [];
+    const $ = await this.readPage(response, url.toString());
+    const json = parseJson(
+      $('script#__NEXT_DATA__[type="application/json"]').html() || '',
+    );
+    const state = json?.props?.pageProps?.__APOLLO_STATE__;
+    const query = state?.ROOT_QUERY ?? {};
+    const ranking = Object.keys(query).find(k => k.startsWith('rankedWorks('));
+    // The page has more works than the ranking, for example advertised ones.
+    const nodes: ({ __ref: string } | null)[] | undefined =
+      ranking && query[ranking]?.nodes;
+    if (!Array.isArray(nodes)) {
+      throw createPluginError(PluginError.InvalidResponse, {
+        url: url.toString(),
       });
-    });
-
-    return novels;
+    }
+    return nodes
+      .map((node): Work | undefined => state[node?.__ref ?? ''])
+      .filter((work): work is Work => Boolean(work))
+      .map(work => ({
+        name: work.title,
+        path: `/works/${work.id}`,
+        cover: work.adminCoverImageUrl ?? undefined,
+      }));
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
@@ -182,12 +212,16 @@ class KakuyomuPlugin implements Plugin.PluginBase {
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
-    const url = new URL(chapterPath, this.site);
-    const html = await fetchText(url.toString());
-    const $ = loadCheerio(html);
+    const url = new URL(chapterPath, this.site).toString();
+    const $ = await this.readPage(await fetchApi(url), url);
     const chapterTitle = $('.chapterTitle').text() ?? '';
     const episodeTitle = $('.widget-episodeTitle').html() ?? '';
-    const episodeBody = $('.widget-episodeBody').html() ?? '';
+    const $body = $('.widget-episodeBody');
+    $body.find('script, style').remove();
+    if (!$body.text().trim() && !$body.find('img').length) {
+      throw createPluginError(PluginError.EmptyContent, { url });
+    }
+    const episodeBody = $body.html() ?? '';
     const chapterText = `
     <div>
       ${chapterTitle ? `<h1>${chapterTitle}</h1>` : ''}

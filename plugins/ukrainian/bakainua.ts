@@ -1,15 +1,31 @@
-import { load as parseHTML } from 'cheerio';
+import { load as parseHTML, CheerioAPI } from 'cheerio';
 import { fetchApi } from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
 import { Filters, FilterTypes } from '@libs/filterInputs';
+import {
+  assertNoChallenge,
+  checkResponse,
+  createPluginError,
+  PluginError,
+} from '@libs/pluginError';
 
 class BakaInUa implements Plugin.PluginBase {
   id = 'bakainua';
   name = 'BakaInUA';
   icon = 'src/uk/bakainua/icon.png';
   site = 'https://baka.in.ua';
-  version = '3.1.7';
+  version = '3.2.0';
+
+  // A path has a slash at its start or not: both are in the libraries.
+  resolveUrl = (path: string) => `${this.site}/${path.replace(/^\/+/, '')}`;
+
+  private async page(path: string): Promise<CheerioAPI> {
+    const url = this.resolveUrl(path);
+    const html = await checkResponse(await fetchApi(url)).text();
+    assertNoChallenge(html, url);
+    return parseHTML(html);
+  }
 
   async popularNovels(
     pageNo: number,
@@ -18,224 +34,149 @@ class BakaInUa implements Plugin.PluginBase {
       showLatestNovels,
     }: Plugin.PopularNovelsOptions<typeof this.filters>,
   ): Promise<Plugin.NovelItem[]> {
-    const fictionIds: string[] = [];
-    const url = new URL(this.site + '/fictions/alphabetical');
-
-    if (pageNo > 1) url.searchParams.append('page', pageNo.toString());
-    if (showLatestNovels || (filters && filters.only_new.value))
-      url.searchParams.append('only_new', '1');
-    if (filters) {
-      if (filters.longreads.value) url.searchParams.append('longreads', '1');
-      if (filters.finished.value) url.searchParams.append('finished', '1');
-      if (filters.genre.value !== '')
-        url.searchParams.append('genre', filters.genre.value);
-    }
-
-    const result = await fetchApi(url.toString(), {
-      headers: { 'user-agent': 'Mozilla/5.0' },
-    });
-
-    const body = await result.text();
-    const $ = parseHTML(body);
-
-    $('[data-fiction-picker-id-param]').each((_, elem) => {
-      const id = $(elem).attr('data-fiction-picker-id-param');
-      if (id) fictionIds.push(id);
-    });
-
-    const requests = fictionIds.map(
-      async (id): Promise<Plugin.NovelItem | null> => {
-        try {
-          const res = await fetchApi(`${this.site}/fictions/${id}/details`, {
-            headers: { 'user-agent': 'Mozilla/5.0' },
-          });
-          const detailHtml = await res.text();
-          const $d = parseHTML(detailHtml);
-          const link = $d('a').first();
-
-          return {
-            name: $d('h3').text().trim(),
-            path: link.attr('href')?.replace(this.site + '/', '') || '',
-            cover: this.site + link.find('img').attr('src'),
-          };
-        } catch (e) {
-          return null;
-        }
-      },
+    // Cloudflare checks this page when it has a query. After the reader opened
+    // such a page in the WebView once, the app has the cookie for the others.
+    const query: string[] = [];
+    if (pageNo > 1) query.push(`page=${pageNo}`);
+    if (showLatestNovels || filters?.only_new.value) query.push('only_new=1');
+    if (filters?.longreads.value) query.push('longreads=1');
+    if (filters?.finished.value) query.push('finished=1');
+    if (filters?.genre.value) query.push(`genre=${filters.genre.value}`);
+    const $ = await this.page(
+      'fictions/alphabetical' + (query.length ? `?${query.join('&')}` : ''),
     );
 
-    const novels = await Promise.all(requests);
-    return novels.filter((n): n is Plugin.NovelItem => n !== null);
+    const novels: Plugin.NovelItem[] = [];
+    $('article').each((_, elem) => {
+      const link = $(elem).find('h2 a[href^="/fictions/"]');
+      const path = link.attr('href')?.slice(1);
+      if (!path) return;
+      novels.push({
+        name: link.text().trim(),
+        path,
+        cover: $(elem).find('img').attr('src'),
+      });
+    });
+    return novels;
   }
 
-  async parseNovel(novelUrl: string): Promise<Plugin.SourceNovel> {
-    // 1. Спочатку відкриваємо сторінку новели
-    const result = await fetchApi(this.site + '/' + novelUrl, {
-      headers: { 'user-agent': 'Mozilla/5.0' },
-    });
-
-    const body = await result.text();
-    const $ = parseHTML(body);
-
-    // 2. Збираємо доступні переклади
-    const translators = $('turbo-frame#alternative-tabs form')
-      .map((_, form) => {
-        const name = $(form).find('button span').first().text().trim();
-        const ids = $(form)
-          .find('input[name="translator[]"]')
-          .map((_, input) => $(input).attr('value') || '')
-          .get();
-        return { name, ids };
-      })
-      .get();
-
-    // 3. Вибір перекладу (за замовчуванням перший)
-    const selected = translators[0];
-
-    // 4. Будуємо URL з параметрами translator[]
-    const url = new URL(this.site + '/' + novelUrl);
-    if (selected?.ids?.length) {
-      selected.ids.forEach(id => url.searchParams.append('translator[]', id));
-    }
-
-    // 5. Завантажуємо сторінку вже з вибраним перекладом
-    const translatedRes = await fetchApi(url.toString(), {
-      headers: { 'user-agent': 'Mozilla/5.0' },
-    });
-
-    const translatedBody = await translatedRes.text();
-    const $$ = parseHTML(translatedBody);
-
-    let cover = $$('meta[property="og:image"]').attr('content') || '';
-    if (cover && !cover.startsWith('http')) {
-      cover = this.site + cover;
-    }
+  async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
+    const $ = await this.page(novelPath);
+    const title = $('#fiction-title');
+    const author = $('a[rel="author"]').first().text().trim() || 'Невідомо';
 
     const novel: Plugin.SourceNovel = {
-      path: novelUrl,
-      name: $$('h1').first().text().trim(),
-      author: $$('#fictions-author-search').text().trim() || 'Невідомо',
-      artist: $$('#fictions-author-search').text().trim() || 'Невідомо',
-      cover,
-      summary: $$('div.whitespace-pre-line')
-        .first()
-        .text()
-        .replace(/\s+/g, ' ')
-        .trim(),
-      genres: $$('div.flex.flex-wrap.gap-2 span')
-        .map((_, el) => $$(el).text().trim())
+      path: novelPath,
+      name: title.text().trim(),
+      author,
+      artist: author,
+      cover: $('meta[property="og:image"]').attr('content'),
+      summary: $('#fiction-description').text().trim(),
+      genres: $('ul[aria-label="Жанри"] a')
+        .map((_, el) => $(el).text().trim())
         .get()
         .join(', '),
+      status: NovelStatus.Unknown,
     };
 
-    // 7. Статус
-    const statusText = $$('div.text-sm:contains("Статус")') // Знаходимо підпис "Статус"
-      .prev('div.text-2xl') // Беремо попередній div з класом text-2xl
-      .text()
-      .trim();
-
+    const statusText = title.parent().prev().text();
     if (statusText.includes('Заверш')) {
       novel.status = NovelStatus.Completed;
     } else if (statusText.includes('Видаєт')) {
       novel.status = NovelStatus.Ongoing;
     } else if (statusText.includes('Покину')) {
       novel.status = NovelStatus.OnHiatus;
-    } else {
-      novel.status = NovelStatus.Unknown;
     }
 
-    // 8. Глави
-    const chapters: Plugin.ChapterItem[] = [];
-    $$('li.group a[href*="/chapters/"]').each((_, elem) => {
-      const href = $$(elem).attr('href') || '';
-      chapters.push({
-        name: $$(elem).find('span').eq(1).text().trim() || 'Розділ',
-        path: href.replace(this.site + '/', ''),
-        chapterNumber:
-          parseFloat($$(elem).find('span').eq(0).text().replace(',', '.')) || 0,
-        releaseTime: $$(elem).find('span').eq(2).text().trim(),
-      });
-    });
+    // The page has only the newest 20 chapters. Each section (a volume `v-2.0`
+    // or a range `r-101-200`) has an address that gives all of its chapters.
+    const sections = $('[data-section-key]')
+      .map((_, el) => $(el).attr('data-section-key'))
+      .get();
+    const volumes = sections.filter(key => key.startsWith('v-'));
+    const lists = await Promise.all(
+      sections.map(key =>
+        this.sectionChapters(novelPath, key, volumes.length > 1),
+      ),
+    );
 
-    novel.chapters = chapters.reverse();
+    // The site shows the newest chapter first. A second translation of a
+    // volume has its own section, so order by number, but only when no other
+    // volume can use the same numbers.
+    novel.chapters = lists.flat().reverse();
+    if (volumes.length < 2) {
+      novel.chapters.sort(
+        (a, b) => (a.chapterNumber || 0) - (b.chapterNumber || 0),
+      );
+    }
 
     return novel;
   }
 
-  async parseChapter(chapterUrl: string): Promise<string> {
-    const result = await fetchApi(this.site + '/' + chapterUrl, {
-      headers: { 'user-agent': 'Mozilla/5.0' },
-    });
-
-    const body = await result.text();
-    const $ = parseHTML(body);
-
-    // Baka.in.ua використовує ActionText (Trix), текст зазвичай у .trix-content або .prose
-    const content = $(
-      '.trix-content, .prose, article, #chapter-content',
-    ).first();
-
-    // Якщо основний селектор порожній, шукаємо прихований текст у data-атрібутах (особливість Hotwire/Turbo)
-    if (!content.text().trim()) {
-      const hiddenData = $('[data-chapter-content-value]').attr(
-        'data-chapter-content-value',
-      );
-      if (hiddenData) return hiddenData;
-    }
-
-    content.find('script, style, button, form, .ads, .social-share').remove();
-
-    let chapterHtml = content.html();
-
-    // Останній шанс: пошук тексту в JSON всередині скриптів через Regex
-    if (!chapterHtml || chapterHtml.trim().length < 100) {
-      const match = body.match(/"content\\":\\"(.*?)\\"/);
-      if (match && match[1]) {
-        chapterHtml = match[1]
-          .replace(/\\n/g, '<br>')
-          .replace(/\\"/g, '"')
-          .replace(/\\u003c/g, '<')
-          .replace(/\\u003e/g, '>');
-      }
-    }
-
-    return (
-      chapterHtml ||
-      'Контент не знайдено. Можливо, потрібна авторизація на сайті.'
+  private async sectionChapters(
+    novelPath: string,
+    key: string,
+    showVolume: boolean,
+  ) {
+    const $ = await this.page(
+      `${novelPath}/chapter_section?order=desc&section=${key}&offset=0&limit=all`,
     );
-  }
+    const volume = key.match(/^v-(\d+(?:\.[1-9])?)/)?.[1];
+    const prefix = showVolume && volume ? `Том ${volume} · ` : '';
 
-  async searchNovels(searchTerm: string): Promise<Plugin.NovelItem[]> {
-    const url = `${this.site}/search?filter=fiction&search[]=${encodeURIComponent(searchTerm)}`;
-
-    const result = await fetchApi(url, {
-      headers: { 'user-agent': 'Mozilla/5.0' },
-    });
-
-    const body = await result.text();
-    const $ = parseHTML(body);
-    const novels: Plugin.NovelItem[] = [];
-
-    $('turbo-frame#fictions-section a[href^="/fictions/"]').each((_, elem) => {
-      const link = $(elem);
-
-      const href = link.attr('href') || '';
-      if (!href) return;
-
-      // витягуємо id
-      const id = href.replace(/^\/fictions\//, '').replace(/^\/+/, '');
-
-      const name = link.find('h3').first().text().trim();
-
-      const img = link.closest('.group').find('img').attr('src');
-
-      novels.push({
-        path: `/fictions/${id}`, // гарантуємо правильний формат
-        name,
-        cover: img ? this.site + img : '',
+    const chapters: Plugin.ChapterItem[] = [];
+    $('li').each((_, elem) => {
+      const link = $(elem).find('a[href^="/chapters/"]').first();
+      const path = link.attr('href');
+      if (!path) return;
+      const number = link.parent().prev().text().trim();
+      const date = $(elem)
+        .text()
+        .match(/(\d{2})\.(\d{2})\.(\d{4})/);
+      chapters.push({
+        name:
+          prefix +
+          (link.find('span').last().text().trim() || `Розділ ${number}`),
+        path,
+        chapterNumber: parseFloat(number.replace(',', '.')) || 0,
+        releaseTime: date && `${date[3]}-${date[2]}-${date[1]}`,
+        scanlator: $(elem).find('a[href^="/scanlators/"]').first().text(),
       });
     });
+    return chapters;
+  }
 
+  async parseChapter(chapterPath: string): Promise<string> {
+    const $ = await this.page(chapterPath);
+    const content = $('#user-content');
+    content.find('script, style, button, form, .ads').remove();
+    if (!content.text().trim() && !content.find('img').length) {
+      throw createPluginError(PluginError.EmptyContent);
+    }
+    return content.html() || '';
+  }
+
+  async searchNovels(
+    searchTerm: string,
+    pageNo: number,
+  ): Promise<Plugin.NovelItem[]> {
+    if (pageNo > 1) return [];
+
+    // The search box of the site: the best results, without the check that
+    // Cloudflare has for a search in the list.
+    const $ = await this.page(
+      `search/suggestions?q=${encodeURIComponent(searchTerm)}`,
+    );
+    const novels: Plugin.NovelItem[] = [];
+    $('a[data-result-type="fiction"]').each((_, elem) => {
+      const path = $(elem).attr('href')?.slice(1);
+      if (!path) return;
+      novels.push({
+        name: $(elem).find('p').first().text().trim(),
+        path,
+        cover: $(elem).find('img').attr('src'),
+      });
+    });
     return novels;
   }
 
