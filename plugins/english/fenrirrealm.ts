@@ -969,14 +969,14 @@ const readerParagraphSelector = [
   .map(box => `${box} ${visibleParagraph}`)
   .join(', ');
 
-// The host WebView polls this string with querySelectorAll, so it must stay
-// plain descendant selectors: Level-4 `:not(.a .b)` lists throw on older
-// System WebViews and would kill the host's wait loop. The stricter
-// readerParagraphSelector above is only used by Cheerio during extraction.
+// The host WebView polls this string with querySelectorAll. Keep it as plain,
+// ES5/WebView-compatible descendant/child selectors. Direct paragraph children
+// of the reader boxes are later than the hidden decoy divs and exclude nested
+// decoy markup from satisfying readiness.
 const webviewReadySelector = [
-  '[id^="reader-area-"] p',
-  '.reader-area.touch-manipulation p',
-  'div.content-area p',
+  '[id^="reader-area-"] > p',
+  '.reader-area.touch-manipulation > p',
+  'div.content-area > p',
 ].join(', ');
 
 /**
@@ -1585,6 +1585,31 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       return '';
     }
 
+    // Hidden decoys can make the host's selector check succeed while the real
+    // chapter is still hydrating. Require real visible paragraph content before
+    // accepting the capture; this guard is deliberately separate from extraction
+    // so Cheerio can remove decoys and watermarks after a real capture is found.
+    const precheck = loadCheerio(preStripRawHtml(body));
+    const realContainers = precheck(READER_CONTAINER_SELECTOR);
+    if (realContainers.length === 0) {
+      return '';
+    }
+    realContainers.find(HIDDEN_ELEMENTS_SELECTOR).remove();
+    let realParagraphCount = 0;
+    let realTextLength = 0;
+    precheck(realContainers)
+      .find('p')
+      .each((_, el) => {
+        const text = precheck(el).text().trim();
+        if (text.length > 0) {
+          realParagraphCount++;
+          realTextLength += text.length;
+        }
+      });
+    if (realParagraphCount < 2 || realTextLength < 80) {
+      return '';
+    }
+
     const markerIdx = body.indexOf('id="reader-area-');
     if (markerIdx !== -1) {
       const tagStart = body.lastIndexOf('<', markerIdx);
@@ -1623,7 +1648,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
         const res = await fetchViaWebview(url, {
           waitForSelector: webviewReadySelector,
           timeoutMs: WEBVIEW_TIMEOUT_MS,
-          settleMs: 400,
+          settleMs: 1500,
         });
         // The host resolves with `ok: false` when its own selector deadline is
         // reached, but it still returns the captured HTML; the chapter can be
