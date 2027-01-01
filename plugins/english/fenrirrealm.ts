@@ -986,15 +986,15 @@ const webviewReadySelector = [
  * hidden WebView gets a generous budget; the host's own verification window
  * is five minutes.
  */
-const WEBVIEW_TIMEOUT_MS = 150000;
+// Keep cold-load fallback modest on LNReader 2.1.5, whose 1x1 hidden viewport
+// cannot mount Fenrir's IntersectionObserver virtualized reader. App builds
+// with the 390x844 offscreen viewport can solve and render within this budget.
+const WEBVIEW_TIMEOUT_MS = 60000;
 
-/**
- * A cold WebView can spend its first run solving Cap and setting the session
- * cookie even when its selector wait times out before the paragraphs are
- * captured. A second run then loads with the warm cookie and renders quickly,
- * so one retry materially helps borderline devices.
- */
-const WEBVIEW_MAX_ATTEMPTS = 2;
+// One hidden attempt avoids a 2x/5-minute stall on LNReader 2.1.5. A warm
+// #2494 app build usually completes in under 20s, and the follow-up JSON fetch
+// below can recover even if WebView HTML capture remains limited.
+const WEBVIEW_MAX_ATTEMPTS = 1;
 
 class FenrirRealmPlugin implements Plugin.PluginBase {
   id = 'fenrir';
@@ -1687,6 +1687,72 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     const webviewContent = await this.fetchChapterViaWebview(chapterPath);
     if (webviewContent) {
       return webviewContent;
+    }
+
+    // Hidden WebView on LNReader 2.1.5 can solve Cap and set Android's shared
+    // CookieManager even though IntersectionObserver leaves 0 mounted <p> nodes.
+    // Re-fetch the same JSON API once after that timeout; if shared cookies now
+    // work, return decrypted/content-format data instead of forcing the prompt.
+    if (res?.url || chapterPath) {
+      const [rawSlugPath, rawChapterId] = chapterPath.split('~~');
+      const slugPath = normalizeSlugPath(rawSlugPath);
+      const chapterId =
+        rawChapterId && rawChapterId !== 'undefined' ? rawChapterId : undefined;
+      const apiUrl = chapterId
+        ? `${this.site}/api/new/v2/chapters/${chapterId}`
+        : `${this.site}/api/new/v2/series/${slugPath}`;
+      try {
+        const retryRes = await fetchApi(apiUrl, {
+          headers: this.buildChapterHeaders(this.resolveUrl(chapterPath)),
+        });
+        if (retryRes.ok) {
+          const retryJson: APIChapterData = await retryRes.json();
+          this.captureReadTokenHeader(retryRes);
+          if (typeof retryJson.content === 'string' && retryJson.content) {
+            if (retryJson.content_format !== 'encrypted') {
+              return this.formatChapterContent(retryJson.content);
+            }
+            const retryCid = this.getChapterCid(retryJson);
+            const freshToken = await this.getReadToken(retryCid);
+            const decrypted = freshToken
+              ? this.decryptWithToken(retryJson, freshToken)
+              : null;
+            if (decrypted) {
+              return this.formatChapterContent(decrypted);
+            }
+          }
+          if (retryJson.content_format === 'locked') {
+            const remintTarget = this.resolveRemintTarget(retryJson, chapterId);
+            const reminted = await this.remintAndRefetch(
+              apiUrl,
+              remintTarget,
+              this.resolveUrl(chapterPath),
+            );
+            if (reminted?.ok) {
+              const remintedJson: APIChapterData = await reminted.json();
+              if (
+                typeof remintedJson.content === 'string' &&
+                remintedJson.content &&
+                remintedJson.content_format !== 'encrypted'
+              ) {
+                return this.formatChapterContent(remintedJson.content);
+              }
+              if (remintedJson.content_format === 'encrypted') {
+                const remintCid = this.getChapterCid(remintedJson);
+                const remintToken = await this.getReadToken(remintCid);
+                const decrypted = remintToken
+                  ? this.decryptWithToken(remintedJson, remintToken)
+                  : null;
+                if (decrypted) {
+                  return this.formatChapterContent(decrypted);
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Fall through to the visible-WebView recovery prompt.
+      }
     }
 
     const capChallenge =
