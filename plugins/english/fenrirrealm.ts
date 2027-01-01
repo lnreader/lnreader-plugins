@@ -1586,27 +1586,34 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     }
 
     // Hidden decoys can make the host's selector check succeed while the real
-    // chapter is still hydrating. Require real visible paragraph content before
-    // accepting the capture; this guard is deliberately separate from extraction
-    // so Cheerio can remove decoys and watermarks after a real capture is found.
+    // chapter is still hydrating. Require actual visible reader content after
+    // removing hidden elements, but do not impose text-length or paragraph-count
+    // thresholds: valid chapters may contain one short paragraph or only images.
     const precheck = loadCheerio(preStripRawHtml(body));
     const realContainers = precheck(READER_CONTAINER_SELECTOR);
     if (realContainers.length === 0) {
       return '';
     }
     realContainers.find(HIDDEN_ELEMENTS_SELECTOR).remove();
-    let realParagraphCount = 0;
-    let realTextLength = 0;
-    precheck(realContainers)
-      .find('p')
-      .each((_, el) => {
-        const text = precheck(el).text().trim();
-        if (text.length > 0) {
-          realParagraphCount++;
-          realTextLength += text.length;
-        }
-      });
-    if (realParagraphCount < 2 || realTextLength < 80) {
+
+    let hasVisibleChapterContent = false;
+    realContainers.each((_, container) => {
+      if (hasVisibleChapterContent) {
+        return;
+      }
+      const visible = precheck(container)
+        .clone()
+        .find(HIDDEN_ELEMENTS_SELECTOR)
+        .remove()
+        .end();
+      if (
+        visible.find('p').text().trim().length > 0 ||
+        visible.find('img, video, audio, canvas, svg').length > 0
+      ) {
+        hasVisibleChapterContent = true;
+      }
+    });
+    if (!hasVisibleChapterContent) {
       return '';
     }
 
@@ -1673,20 +1680,18 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     chapterPath: string,
     res: Response | null,
   ): Promise<string> {
-    const capChallenge =
-      this.capChallengeRequired || (await this.isCapChallengeResponse(res));
-    if (capChallenge) {
-      // The offscreen 1x1 host WebView does not reliably complete Cap's
-      // proof-of-work/instrumentation. The visible WebView button uses a normal
-      // full-size WebView and shares its session cookies with the next Retry.
-      throw this.verifyInWebViewError(res, true);
-    }
-
+    // Always try the host's hidden WebView first. LNReader builds with the
+    // mobile-sized offscreen viewport can solve Fenrir's Cap PoW there. Older
+    // 1x1 builds will exhaust the fallback and report the visible-WebView retry
+    // instructions below; they no longer need to be special-cased here.
     const webviewContent = await this.fetchChapterViaWebview(chapterPath);
     if (webviewContent) {
       return webviewContent;
     }
-    throw this.verifyInWebViewError(res, false);
+
+    const capChallenge =
+      this.capChallengeRequired || (await this.isCapChallengeResponse(res));
+    throw this.verifyInWebViewError(res, capChallenge);
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
