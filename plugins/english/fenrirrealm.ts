@@ -969,14 +969,15 @@ const readerParagraphSelector = [
   .map(box => `${box} ${visibleParagraph}`)
   .join(', ');
 
-// The host WebView polls this string with querySelectorAll. Keep it as plain,
-// ES5/WebView-compatible descendant/child selectors. Direct paragraph children
-// of the reader boxes are later than the hidden decoy divs and exclude nested
-// decoy markup from satisfying readiness.
+// The host WebView polls this string with querySelectorAll. Keep it ES5/Hermes-
+// compatible and require a visible direct paragraph child of a real reader box.
+// A hidden decoy div or hidden paragraph must not satisfy readiness. The
+// :not([aria-hidden="true"] *) form also rejects paragraphs nested below a
+// hidden ancestor, where the direct-child-only form would otherwise miss them.
 const webviewReadySelector = [
-  '[id^="reader-area-"] > p',
-  '.reader-area.touch-manipulation > p',
-  'div.content-area > p',
+  '[id^="reader-area-"]:not([aria-hidden="true"]):not([aria-hidden="true"] *) > p:not([aria-hidden="true"]):not([aria-hidden="true"] *)',
+  '.reader-area.touch-manipulation:not([aria-hidden="true"]):not([aria-hidden="true"] *) > p:not([aria-hidden="true"]):not([aria-hidden="true"] *)',
+  'div.content-area:not([aria-hidden="true"]):not([aria-hidden="true"] *) > p:not([aria-hidden="true"]):not([aria-hidden="true"] *)',
 ].join(', ');
 
 /**
