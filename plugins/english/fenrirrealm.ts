@@ -267,9 +267,10 @@ function decodeBase64Bytes(b64: string): Uint8Array {
   return outIdx === bytes.length ? bytes : bytes.subarray(0, outIdx);
 }
 
+// The supplementary-plane tag/variation-selector ranges are written as
+// surrogate pairs because the plugin typechecks against an ES5 target.
 const INVISIBLE_CHARS_REGEX =
-  // eslint-disable-next-line no-misleading-character-class
-  /[\u200B-\u200D\uFEFF\u200E\u200F\u202A-\u202E\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
+  /[\u200B-\u200D\uFEFF\u200E\u200F\u202A-\u202E]|\uDB40[\uDC00-\uDC7F]|\uDB40[\uDD00-\uDDEF]/g;
 
 function stripInvisibleChars(text: string): string {
   return text.replace(INVISIBLE_CHARS_REGEX, '');
@@ -968,15 +969,40 @@ const readerParagraphSelector = [
   .map(box => `${box} ${visibleParagraph}`)
   .join(', ');
 
-/** The reader page runs the site's own check first; this is the most it gets. */
+// The host WebView polls this string with querySelectorAll. Keep it ES5/Hermes-
+// compatible and require a visible direct paragraph child of a real reader box.
+// A hidden decoy div or hidden paragraph must not satisfy readiness. The
+// :not([aria-hidden="true"] *) form also rejects paragraphs nested below a
+// hidden ancestor, where the direct-child-only form would otherwise miss them.
+const webviewReadySelector = [
+  '[id^="reader-area-"]:not([aria-hidden="true"]):not([aria-hidden="true"] *) > p:not([aria-hidden="true"]):not([aria-hidden="true"] *)',
+  '.reader-area.touch-manipulation:not([aria-hidden="true"]):not([aria-hidden="true"] *) > p:not([aria-hidden="true"]):not([aria-hidden="true"] *)',
+  'div.content-area:not([aria-hidden="true"]):not([aria-hidden="true"] *) > p:not([aria-hidden="true"]):not([aria-hidden="true"] *)',
+].join(', ');
+
+/**
+ * The reader page runs the site's Cap proof-of-work (hashwx WASM challenges
+ * plus an instrumentation check) before it mints a read token and decrypts
+ * the chapter. On mid/low-end phones that can take well over a minute, so the
+ * hidden WebView gets a generous budget; the host's own verification window
+ * is five minutes.
+ */
+// Keep cold-load fallback modest on LNReader 2.1.5, whose 1x1 hidden viewport
+// cannot mount Fenrir's IntersectionObserver virtualized reader. App builds
+// with the 390x844 offscreen viewport can solve and render within this budget.
 const WEBVIEW_TIMEOUT_MS = 60000;
+
+// One hidden attempt avoids a 2x/5-minute stall on LNReader 2.1.5. A warm
+// #2494 app build usually completes in under 20s, and the follow-up JSON fetch
+// below can recover even if WebView HTML capture remains limited.
+const WEBVIEW_MAX_ATTEMPTS = 1;
 
 class FenrirRealmPlugin implements Plugin.PluginBase {
   id = 'fenrir';
   name = 'Fenrir Realm';
   icon = 'src/en/fenrirrealm/icon.png';
   site = 'https://fenrirealm.com';
-  version = '1.2.3';
+  version = '1.2.4';
   imageRequestInit?: Plugin.ImageRequestInit | undefined = undefined;
 
   private cachedReadToken: CachedReadToken | null = null;
@@ -984,8 +1010,8 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   private readTokenGetUnsupported = false;
   private consecutiveMint403 = 0;
   private mintCooldownUntil = 0;
+  private capChallengeRequired = false;
 
-  hideLocked = storage.get('hideLocked');
   pluginSettings = {
     hideLocked: {
       value: '',
@@ -1063,22 +1089,46 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     );
   }
 
-  private buildChapterHeaders(): Record<string, string> {
+  /**
+   * The read-token gate scores requests like the site's own same-origin
+   * browser fetch: a mint without `Origin`/`Referer`/`Sec-Fetch-*` is answered
+   * with `403 challenge_required` even when the session cookies are valid.
+   * These headers mirror what the chapter page sends.
+   */
+  private browserHeaderOverrides(refererUrl?: string): Record<string, string> {
     const headers: Record<string, string> = {
-      'Accept': 'application/json',
-      'X-Accepts-Encrypted-Content': '3',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Sec-Fetch-Site': 'same-origin',
+      'Sec-Fetch-Mode': 'cors',
+      'Sec-Fetch-Dest': 'empty',
     };
-    const activeToken = this.getActiveTokenValue();
-    if (activeToken) {
-      headers['Cookie'] = `fr_read=${activeToken}`;
+    if (refererUrl) {
+      headers['Referer'] = refererUrl;
     }
     return headers;
+  }
+
+  private buildChapterHeaders(refererUrl?: string): Record<string, string> {
+    // Do not set a single `Cookie: fr_read=...` header here. The host cookie
+    // jar owns the rotating fr_read cookie plus fr_vid/np_session/cf_clearance;
+    // replacing the whole header can send a stale token during batch downloads.
+    return {
+      'Accept': 'application/json',
+      'X-Accepts-Encrypted-Content': '3',
+      ...this.browserHeaderOverrides(refererUrl),
+    };
   }
 
   private hasFetchViaWebview(): boolean {
     const fetchViaWebview = (fetchLib as { fetchViaWebview?: unknown })
       .fetchViaWebview;
     return typeof fetchViaWebview === 'function';
+  }
+
+  // TypeScript's control-flow narrowing does not see the assignment inside the
+  // async mint closure after the await, so expose the field with its real type.
+  private getLastMintRefusal(): Response | null {
+    return this.lastMintRefusal;
   }
 
   private canAttemptMint(
@@ -1110,12 +1160,13 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
   private async remintAndRefetch(
     apiUrl: string,
     remintTarget?: string | number | null,
+    refererUrl?: string,
   ): Promise<Response | null> {
-    if (!(await this.mintReadToken(remintTarget))) {
+    if (!(await this.mintReadToken(remintTarget, refererUrl))) {
       return null;
     }
     const retryRes = await fetchApi(apiUrl, {
-      headers: this.buildChapterHeaders(),
+      headers: this.buildChapterHeaders(refererUrl),
     });
     if (retryRes.status === 429) {
       throw this.createRateLimitedError();
@@ -1126,6 +1177,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
 
   private async mintReadToken(
     chapterTarget?: string | number | null,
+    refererUrl?: string,
   ): Promise<boolean> {
     this.lastMintRefusal = null;
     try {
@@ -1137,14 +1189,13 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       ) {
         payload.chapter_id = String(chapterTarget);
       }
-      const requestMint = async (cookieToken: string | null) => {
+      const requestMint = async () => {
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
           'Accept': 'application/json',
+          'Origin': this.site,
+          ...this.browserHeaderOverrides(refererUrl),
         };
-        if (cookieToken) {
-          headers['Cookie'] = `fr_read=${cookieToken}`;
-        }
         const res = await fetchApi(`${this.site}/api/read-token`, {
           method: 'POST',
           headers,
@@ -1152,6 +1203,9 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
         });
         if (!res.ok) {
           this.lastMintRefusal = res;
+          if (await this.isCapChallengeResponse(res)) {
+            this.capChallengeRequired = true;
+          }
           return null;
         }
         const data = await res.json();
@@ -1162,12 +1216,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
           : null;
       };
 
-      const activeToken = this.getActiveTokenValue();
-      let data = await requestMint(activeToken);
-      if (!data && activeToken) {
-        this.cachedReadToken = null;
-        data = await requestMint(null);
-      }
+      const data = await requestMint();
       if (data) {
         this.lastMintRefusal = null;
         this.consecutiveMint403 = 0;
@@ -1176,7 +1225,8 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
         return true;
       }
       this.cachedReadToken = null;
-      if (this.lastMintRefusal?.status === 403 && this.hasFetchViaWebview()) {
+      const refusal = this.getLastMintRefusal();
+      if (refusal?.status === 403 && this.hasFetchViaWebview()) {
         this.consecutiveMint403++;
         if (this.consecutiveMint403 >= 2) {
           this.mintCooldownUntil = Date.now() + MINT_403_COOLDOWN_MS;
@@ -1188,9 +1238,46 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     }
   }
 
-  private verifyInWebViewError(refusal?: Response | null): Error {
+  private async isCapChallengeResponse(
+    res?: Response | null,
+  ): Promise<boolean> {
+    if (!res || res.status !== 403) {
+      return false;
+    }
+    try {
+      const data = (await res
+        .clone()
+        .json()
+        .catch(() => null)) as Record<string, unknown> | null;
+      if (!data) {
+        return false;
+      }
+      if (data.challenge_required === true) {
+        return true;
+      }
+      const message = [data.error, data.message, data.code]
+        .filter(value => typeof value === 'string')
+        .join(' ')
+        .toLowerCase();
+      return /captcha|challenge|proof[- ]of[- ]work|\bcap\b/.test(message);
+    } catch {
+      return false;
+    }
+  }
+
+  private verifyInWebViewError(
+    refusal?: Response | null,
+    capChallenge = true,
+  ): Error {
+    const message = capChallenge
+      ? 'Fenrir Realm requires a one-time browser proof-of-work check (Cap). ' +
+        'Tap WebView below, wait on the chapter page until the actual chapter text appears ' +
+        '(reload once if it stays on “Verifying access…”), then close the WebView and tap Retry. ' +
+        'The verification normally stays valid for later chapters and chapter downloads.'
+      : 'Fenrir Realm could not load this chapter through the plugin. ' +
+        'Tap WebView below, wait for the chapter page to finish loading, then close it and tap Retry.';
     const error: Error & { status?: number; response?: Response } = new Error(
-      'Chapter is protected by Cloudflare Turnstile. Please open this chapter in WebView to verify and try again.',
+      message,
     );
     if (refusal && !refusal.ok) {
       error.status = refusal.status;
@@ -1208,16 +1295,11 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     if (cached !== null) return cached;
     if (this.readTokenGetUnsupported) return null;
     try {
-      const headers: Record<string, string> = {
-        'Accept': 'application/json',
-      };
-      const activeToken = this.getActiveTokenValue();
-      if (activeToken) {
-        headers['Cookie'] = `fr_read=${activeToken}`;
-      }
       const res = await fetchApi(`${this.site}/api/read-token`, {
         method: 'GET',
-        headers,
+        headers: {
+          'Accept': 'application/json',
+        },
       });
       if (res.status === 405) {
         this.readTokenGetUnsupported = true;
@@ -1466,7 +1548,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
 
     let chapters = rawChapters;
 
-    if (this.hideLocked) {
+    if (storage.get('hideLocked')) {
       chapters = chapters.filter((c: APIChapter) => !c.locked?.price);
     }
 
@@ -1504,6 +1586,38 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       return '';
     }
 
+    // Hidden decoys can make the host's selector check succeed while the real
+    // chapter is still hydrating. Require actual visible reader content after
+    // removing hidden elements, but do not impose text-length or paragraph-count
+    // thresholds: valid chapters may contain one short paragraph or only images.
+    const precheck = loadCheerio(preStripRawHtml(body));
+    const realContainers = precheck(READER_CONTAINER_SELECTOR);
+    if (realContainers.length === 0) {
+      return '';
+    }
+    realContainers.find(HIDDEN_ELEMENTS_SELECTOR).remove();
+
+    let hasVisibleChapterContent = false;
+    realContainers.each((_, container) => {
+      if (hasVisibleChapterContent) {
+        return;
+      }
+      const visible = precheck(container)
+        .clone()
+        .find(HIDDEN_ELEMENTS_SELECTOR)
+        .remove()
+        .end();
+      if (
+        visible.find('p').text().trim().length > 0 ||
+        visible.find('img, video, audio, canvas, svg').length > 0
+      ) {
+        hasVisibleChapterContent = true;
+      }
+    });
+    if (!hasVisibleChapterContent) {
+      return '';
+    }
+
     const markerIdx = body.indexOf('id="reader-area-');
     if (markerIdx !== -1) {
       const tagStart = body.lastIndexOf('<', markerIdx);
@@ -1536,36 +1650,124 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     if (typeof fetchViaWebview !== 'function') {
       return null;
     }
-    try {
-      const res = await fetchViaWebview(this.resolveUrl(chapterPath), {
-        waitForSelector: readerParagraphSelector,
-        timeoutMs: WEBVIEW_TIMEOUT_MS,
-        settleMs: 400,
-      });
-      if (!res?.ok || !res.html) {
-        return null;
+    const url = this.resolveUrl(chapterPath);
+    for (let attempt = 1; attempt <= WEBVIEW_MAX_ATTEMPTS; attempt++) {
+      try {
+        const res = await fetchViaWebview(url, {
+          waitForSelector: webviewReadySelector,
+          timeoutMs: WEBVIEW_TIMEOUT_MS,
+          settleMs: 1500,
+        });
+        // The host resolves with `ok: false` when its own selector deadline is
+        // reached, but it still returns the captured HTML; the chapter can be
+        // present (or nearly so), so try extraction whenever HTML exists.
+        const html = res?.html;
+        if (html) {
+          const extracted = this.extractChapterHtml(html);
+          if (extracted) {
+            this.consecutiveMint403 = 0;
+            this.mintCooldownUntil = 0;
+            return extracted;
+          }
+        }
+      } catch {
+        // A host timeout rejects; fall through to a fresh WebView attempt.
       }
-      const extracted = this.extractChapterHtml(res.html);
-      if (extracted) {
-        this.consecutiveMint403 = 0;
-        this.mintCooldownUntil = 0;
-        return extracted;
-      }
-      return null;
-    } catch {
-      return null;
     }
+    return null;
   }
 
   private async fetchViaWebviewOrThrow(
     chapterPath: string,
     res: Response | null,
   ): Promise<string> {
+    // Always try the host's hidden WebView first. LNReader builds with the
+    // mobile-sized offscreen viewport can solve Fenrir's Cap PoW there. Older
+    // 1x1 builds will exhaust the fallback and report the visible-WebView retry
+    // instructions below; they no longer need to be special-cased here.
     const webviewContent = await this.fetchChapterViaWebview(chapterPath);
     if (webviewContent) {
       return webviewContent;
     }
-    throw this.verifyInWebViewError(res);
+
+    // Hidden WebView on LNReader 2.1.5 can solve Cap and set Android's shared
+    // CookieManager even though IntersectionObserver leaves 0 mounted <p> nodes.
+    // Re-fetch the same JSON API once after that timeout; if shared cookies now
+    // work, return decrypted/content-format data instead of forcing the prompt.
+    if (res?.url || chapterPath) {
+      const [rawSlugPath, rawChapterId] = chapterPath.split('~~');
+      const slugPath = normalizeSlugPath(rawSlugPath);
+      const chapterId =
+        rawChapterId && rawChapterId !== 'undefined' ? rawChapterId : undefined;
+      const apiUrl = chapterId
+        ? `${this.site}/api/new/v2/chapters/${chapterId}`
+        : `${this.site}/api/new/v2/series/${slugPath}`;
+      try {
+        const retryRes = await fetchApi(apiUrl, {
+          headers: this.buildChapterHeaders(this.resolveUrl(chapterPath)),
+        });
+        if (retryRes.status === 429) {
+          throw this.createRateLimitedError();
+        }
+        if (retryRes.ok) {
+          const retryJson: APIChapterData = await retryRes.json();
+          this.captureReadTokenHeader(retryRes);
+          if (retryJson.content_format === 'encrypted') {
+            const retryCid = this.getChapterCid(retryJson);
+            const freshToken = await this.getReadToken(retryCid);
+            const decrypted = freshToken
+              ? this.decryptWithToken(retryJson, freshToken)
+              : null;
+            if (decrypted) {
+              return this.formatChapterContent(decrypted);
+            }
+          } else if (
+            typeof retryJson.content === 'string' &&
+            retryJson.content
+          ) {
+            return this.formatChapterContent(retryJson.content);
+          }
+          if (retryJson.content_format === 'locked') {
+            const remintTarget = this.resolveRemintTarget(retryJson, chapterId);
+            const reminted = await this.remintAndRefetch(
+              apiUrl,
+              remintTarget,
+              this.resolveUrl(chapterPath),
+            );
+            if (reminted?.ok) {
+              const remintedJson: APIChapterData = await reminted.json();
+              if (remintedJson.content_format === 'encrypted') {
+                const remintCid = this.getChapterCid(remintedJson);
+                const remintToken = await this.getReadToken(remintCid);
+                const decrypted = remintToken
+                  ? this.decryptWithToken(remintedJson, remintToken)
+                  : null;
+                if (decrypted) {
+                  return this.formatChapterContent(decrypted);
+                }
+              } else if (
+                typeof remintedJson.content === 'string' &&
+                remintedJson.content
+              ) {
+                return this.formatChapterContent(remintedJson.content);
+              }
+            }
+          }
+        }
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          (error as Error & { status?: number }).status === 429
+        ) {
+          throw error;
+        }
+        // Fall through to the visible-WebView recovery prompt.
+      }
+    }
+
+    const capChallenge =
+      this.capChallengeRequired || (await this.isCapChallengeResponse(res));
+    throw this.verifyInWebViewError(res, capChallenge);
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
@@ -1574,11 +1776,13 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
     const chapterId =
       rawChapterId && rawChapterId !== 'undefined' ? rawChapterId : undefined;
     this.lastMintRefusal = null;
+    this.capChallengeRequired = false;
     let apiUrl = chapterId
       ? `${this.site}/api/new/v2/chapters/${chapterId}`
       : `${this.site}/api/new/v2/series/${slugPath}`;
     const initialCid =
       chapterId && /^\d+$/.test(chapterId) ? parseInt(chapterId, 10) : null;
+    const chapterPageUrl = this.resolveUrl(chapterPath);
 
     let attemptedMintTarget: string | null | undefined;
     let initialMintRefused403 = false;
@@ -1587,13 +1791,22 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       Date.now() >= this.mintCooldownUntil
     ) {
       attemptedMintTarget = chapterId || null;
-      const minted = await this.mintReadToken(attemptedMintTarget);
-      if (!minted && this.lastMintRefusal?.status === 403) {
+      const minted = await this.mintReadToken(
+        attemptedMintTarget,
+        chapterPageUrl,
+      );
+      if (!minted && this.getLastMintRefusal()?.status === 403) {
         initialMintRefused403 = true;
       }
     }
 
-    let res = await fetchApi(apiUrl, { headers: this.buildChapterHeaders() });
+    let res = await fetchApi(apiUrl, {
+      headers: this.buildChapterHeaders(chapterPageUrl),
+    });
+
+    if (res.status === 403 && !this.capChallengeRequired) {
+      this.capChallengeRequired = await this.isCapChallengeResponse(res);
+    }
 
     if (!res.ok && res.status === 404) {
       const novelSlug = slugPath.split('/')[0];
@@ -1619,7 +1832,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
           if (targetId) {
             apiUrl = `${this.site}/api/new/v2/chapters/${targetId}`;
             res = await fetchApi(apiUrl, {
-              headers: this.buildChapterHeaders(),
+              headers: this.buildChapterHeaders(chapterPageUrl),
             });
           }
         }
@@ -1636,15 +1849,20 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
 
     if (res.status === 403) {
       if (!initialMintRefused403 && Date.now() >= this.mintCooldownUntil) {
-        const retryRes = await this.remintAndRefetch(apiUrl, chapterId || null);
+        const retryRes = await this.remintAndRefetch(
+          apiUrl,
+          chapterId || null,
+          chapterPageUrl,
+        );
         if (retryRes) {
           res = retryRes;
         }
       }
       if (!res.ok && res.status === 403) {
+        const mintRefusal = this.getLastMintRefusal();
         return this.fetchViaWebviewOrThrow(
           chapterPath,
-          this.lastMintRefusal?.status === 403 ? this.lastMintRefusal : res,
+          mintRefusal?.status === 403 ? mintRefusal : res,
         );
       }
     }
@@ -1677,7 +1895,11 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
             initialMintRefused403,
           )
         ) {
-          const retryRes = await this.remintAndRefetch(apiUrl, remintTarget);
+          const retryRes = await this.remintAndRefetch(
+            apiUrl,
+            remintTarget,
+            chapterPageUrl,
+          );
           if (retryRes?.ok) {
             json = await retryRes.json();
           }
@@ -1698,7 +1920,11 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
               initialMintRefused403,
             )
           ) {
-            const retryRes = await this.remintAndRefetch(apiUrl, remintTarget);
+            const retryRes = await this.remintAndRefetch(
+              apiUrl,
+              remintTarget,
+              chapterPageUrl,
+            );
             if (retryRes?.ok) {
               const retryJson: APIChapterData = await retryRes.json();
               const retryCid = this.getChapterCid(retryJson);
@@ -1726,7 +1952,10 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
 
       if (json.content_format === 'locked') {
         this.cachedReadToken = null;
-        return this.fetchViaWebviewOrThrow(chapterPath, this.lastMintRefusal);
+        return this.fetchViaWebviewOrThrow(
+          chapterPath,
+          this.getLastMintRefusal(),
+        );
       }
 
       if (typeof json.content === 'string' && json.content) {
@@ -1770,7 +1999,7 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
       // ignore
     }
 
-    throw this.verifyInWebViewError(this.lastMintRefusal);
+    throw this.verifyInWebViewError(this.getLastMintRefusal());
   }
 
   async searchNovels(
