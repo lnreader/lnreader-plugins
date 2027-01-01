@@ -1705,13 +1705,13 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
         const retryRes = await fetchApi(apiUrl, {
           headers: this.buildChapterHeaders(this.resolveUrl(chapterPath)),
         });
+        if (retryRes.status === 429) {
+          throw this.createRateLimitedError();
+        }
         if (retryRes.ok) {
           const retryJson: APIChapterData = await retryRes.json();
           this.captureReadTokenHeader(retryRes);
-          if (typeof retryJson.content === 'string' && retryJson.content) {
-            if (retryJson.content_format !== 'encrypted') {
-              return this.formatChapterContent(retryJson.content);
-            }
+          if (retryJson.content_format === 'encrypted') {
             const retryCid = this.getChapterCid(retryJson);
             const freshToken = await this.getReadToken(retryCid);
             const decrypted = freshToken
@@ -1720,6 +1720,11 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
             if (decrypted) {
               return this.formatChapterContent(decrypted);
             }
+          } else if (
+            typeof retryJson.content === 'string' &&
+            retryJson.content
+          ) {
+            return this.formatChapterContent(retryJson.content);
           }
           if (retryJson.content_format === 'locked') {
             const remintTarget = this.resolveRemintTarget(retryJson, chapterId);
@@ -1730,13 +1735,6 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
             );
             if (reminted?.ok) {
               const remintedJson: APIChapterData = await reminted.json();
-              if (
-                typeof remintedJson.content === 'string' &&
-                remintedJson.content &&
-                remintedJson.content_format !== 'encrypted'
-              ) {
-                return this.formatChapterContent(remintedJson.content);
-              }
               if (remintedJson.content_format === 'encrypted') {
                 const remintCid = this.getChapterCid(remintedJson);
                 const remintToken = await this.getReadToken(remintCid);
@@ -1746,11 +1744,22 @@ class FenrirRealmPlugin implements Plugin.PluginBase {
                 if (decrypted) {
                   return this.formatChapterContent(decrypted);
                 }
+              } else if (
+                typeof remintedJson.content === 'string' &&
+                remintedJson.content
+              ) {
+                return this.formatChapterContent(remintedJson.content);
               }
             }
           }
         }
-      } catch {
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          (error as Error & { status?: number }).status === 429
+        ) {
+          throw error;
+        }
         // Fall through to the visible-WebView recovery prompt.
       }
     }
