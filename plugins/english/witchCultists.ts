@@ -42,7 +42,7 @@ const mainNovelItem: Plugin.NovelItem = {
 class WitchCultistsPlugin implements Plugin.PluginBase {
   id = 'witchCultists';
   name = 'Witch Cultists';
-  icon = 'siteNotAvailable.png';
+  icon = 'src/en/witchCultists/icon.png';
   site = `${baseUrl}/`;
   version = '1.1.1';
 
