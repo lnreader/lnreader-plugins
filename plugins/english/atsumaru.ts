@@ -704,19 +704,21 @@ class Atsumaru implements Plugin.PluginBase {
             : raw.indexOf('cancel') >= 0
               ? NovelStatus.Cancelled
               : NovelStatus.Unknown;
-    const info: { label: string; value: string }[] = [];
+    const stats: string[] = [];
     if (details.views && this.isOn('showViews')) {
-      info.push({ label: 'Views', value: details.views });
+      stats.push(`Views: ${details.views}`);
     }
     if (details.readTime && this.isOn('showReadTime')) {
-      info.push({ label: 'Expected read time', value: details.readTime });
+      stats.push(`Expected read time: ${details.readTime}`);
     }
+    const summary = [details.summary, stats.join('\n')]
+      .filter(Boolean)
+      .join('\n\n');
     return {
-      info: info.length ? info : undefined,
       path: novelPath,
       name: details.name,
       cover: details.cover,
-      summary: details.summary,
+      summary: summary || undefined,
       author: details.author,
       artist: details.artist,
       genres: details.genres.length ? details.genres.join(', ') : undefined,
